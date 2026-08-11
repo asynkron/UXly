@@ -1,0 +1,27 @@
+{
+  "name": "uxly",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Browser-rendered UI consistency analysis for agents, CI, and humans",
+  "type": "module",
+  "bin": {
+    "uxly": "./bin/uxly.mjs"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "content.js",
+    "README.md"
+  ],
+  "scripts": {
+    "uxly": "node ./bin/uxly.mjs",
+    "check": "node --check background.js && node --check content.js && node --check sidepanel.js && node --check demo-icons.js && node --check demo-expectations.js && node --check bin/uxly.mjs && node --check lib/cdp.mjs && node --check lib/analyze-page.mjs && node --check scripts/test-demo.mjs && node --check scripts/test-cli.mjs",
+    "test": "npm run test:demo && npm run test:cli",
+    "test:demo": "node scripts/test-demo.mjs",
+    "test:cli": "node scripts/test-cli.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT"
+}

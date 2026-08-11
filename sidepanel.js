@@ -18,6 +18,19 @@
   const statusEl = document.getElementById("status");
   const tabs = document.querySelectorAll(".tab");
   const tabContents = document.querySelectorAll(".tab-content");
+  let lastVisibleTabCaptureAt = 0;
+
+  async function captureVisibleTabPaced(windowId) {
+    const callsPerSecond = chrome.tabs.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND || 2;
+    const minimumInterval = Math.ceil(1000 / callsPerSecond) + 25;
+    const remainingDelay = lastVisibleTabCaptureAt + minimumInterval - Date.now();
+    if (remainingDelay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, remainingDelay));
+    }
+    const screenshot = await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
+    lastVisibleTabCaptureAt = Date.now();
+    return screenshot;
+  }
 
   // ─── Tabs ──────────────────────────────────────────────────
 
@@ -48,14 +61,97 @@
 
       if (!result) throw new Error("Analysis returned no data. The page might block content scripts.");
 
-      analysisResult = result;
-      renderAll(result);
+      let refinedResult = result;
+      let textHidden = false;
+      let normalScreenshot = null;
+      let cleanScreenshot = null;
+      let blackMaskScreenshot = null;
+      let whiteMaskScreenshot = null;
+      try {
+        normalScreenshot = await captureVisibleTabPaced(tab.windowId);
+
+        const [{ result: hiddenTextCount }] = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => window.uxlySetTextCaptureMode?.("clean") ?? 0,
+        });
+        textHidden = hiddenTextCount > 0;
+
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve))
+          ),
+        });
+        cleanScreenshot = await captureVisibleTabPaced(tab.windowId);
+
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => window.uxlySetTextCaptureMode?.("black"),
+        });
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve))
+          ),
+        });
+        blackMaskScreenshot = await captureVisibleTabPaced(tab.windowId);
+
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => window.uxlySetTextCaptureMode?.("white"),
+        });
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve))
+          ),
+        });
+        whiteMaskScreenshot = await captureVisibleTabPaced(tab.windowId);
+      } catch (screenshotError) {
+        console.warn("UXly screenshot contrast refinement unavailable:", screenshotError);
+        refinedResult = {
+          ...result,
+          contrastRefinementError: screenshotError.message,
+        };
+      } finally {
+        if (textHidden) {
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            func: () => window.uxlyRestoreText?.(),
+          }).catch((restoreError) => {
+            console.error("UXly could not restore page text:", restoreError);
+          });
+        }
+      }
+
+      if (normalScreenshot && cleanScreenshot && blackMaskScreenshot && whiteMaskScreenshot) {
+        try {
+          const [{ result: screenshotResult }] = await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            func: (normal, clean, blackMask, whiteMask) =>
+              window.uxlyRefineWithScreenshots(normal, clean, blackMask, whiteMask),
+            args: [normalScreenshot, cleanScreenshot, blackMaskScreenshot, whiteMaskScreenshot],
+          });
+          if (screenshotResult) refinedResult = screenshotResult;
+        } catch (refinementError) {
+          console.warn("UXly could not analyze captured pixels:", refinementError);
+          refinedResult = {
+            ...result,
+            contrastRefinementError: refinementError.message,
+          };
+        }
+      }
+
+      analysisResult = refinedResult;
+      renderAll(refinedResult);
       btnExport.disabled = false;
       btnClear.disabled = false;
-      const fc = result.summary.findingCounts || {};
+      const fc = refinedResult.summary.findingCounts || {};
+      const contrastLabel = refinedResult.contrastMethod?.includes("pixel") ? "pixels" : "DOM";
+      statusEl.title = refinedResult.contrastMethod || "";
       setStatus(
-        `${result.score}/100  \u2022  ${fc.error || 0}E ${fc.warn || 0}W ${fc.info || 0}I  \u2022  ${countComponents(result.visualUnits)} components`,
-        result.score >= 80 ? "success" : ""
+        `${refinedResult.score}/100  \u2022  ${fc.error || 0}E ${fc.warn || 0}W ${fc.info || 0}I  \u2022  ${countComponents(refinedResult.visualUnits)} components  \u2022  ${contrastLabel}`,
+        refinedResult.score >= 80 ? "success" : ""
       );
     } catch (err) {
       setStatus("Error: " + err.message, "error");

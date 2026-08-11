@@ -2,9 +2,41 @@
 
 # UXly — UI Consistency Inspector
 
-A Chrome extension that inspects web pages for UI consistency issues. UXly scans live DOM elements, computed styles, CSS variables, and layout geometry to surface visual defects that are hard to catch by eye. Designed for designers, developers, and AI agents verifying UI coherence.
+A browser-rendered UI consistency analyzer for humans, agents, and CI. UXly scans live DOM elements, computed styles, CSS variables, layout geometry, and captured pixels to surface visual defects that are hard to catch by eye. It is available as a command-line tool and as a Chrome side panel.
 
-## Installation
+## Agent and CLI usage
+
+UXly requires Node.js 22 or newer and a Chromium-family browser. It automatically
+finds Playwright-installed Chromium builds and common Chrome/Chromium locations;
+set `CHROME_PATH` or pass `--chrome` when the executable lives elsewhere.
+
+```bash
+./bin/uxly.mjs --help
+./bin/uxly.mjs analyze http://localhost:5173 --json
+./bin/uxly.mjs analyze http://localhost:5173 --output .uxly/report.json --fail-on error
+```
+
+The package also exposes an `uxly` binary, so a local global installation is
+optional:
+
+```bash
+npm install -g .
+uxly analyze https://example.com --json
+```
+
+To inspect a tab in an existing Chromium instance with remote debugging enabled:
+
+```bash
+uxly analyze --cdp http://localhost:9222 --target localhost --json
+```
+
+Use `uxly analyze --help` for the complete, agent-readable contract. JSON is
+written only to stdout; operational errors go to stderr. The result includes
+`schemaVersion`, `uxlyVersion`, the normal UXly analysis, capture method and
+coverage, viewport, and elapsed time. Exit code `1` means a requested `--fail-on`
+threshold was reached; operational and usage failures return `2`.
+
+## Chrome extension installation
 
 1. Clone this repo
 2. Open `chrome://extensions/` and enable **Developer mode**
@@ -41,7 +73,12 @@ Analyzes CSS custom properties for background/surface tokens (`--bg-*`, `--surfa
 
 ### Contrast & Accessibility
 
-WCAG 2.1 AA compliance checks with palette-aware fix suggestions.
+WCAG 2.1 AA compliance checks with palette-aware fix suggestions. The CLI and
+extension capture the visible viewport normally, without text, with black text,
+and with white text. Normal/clean pixels provide the rendered foreground and
+fully composited background. Black/white pixels provide a background-independent
+glyph mask, so even foreground gradients that disappear into background gradients
+are measured. This also covers opacity, images, filters, and stacked layers.
 
 | Check | Severity | Description |
 |---|---|---|
@@ -84,6 +121,8 @@ Flags visual sprawl across repeated component types.
 | `too-many-weights` | warn | A component type uses too many distinct font weights |
 | `inconsistent-rounding` | warn | Border radius values vary unexpectedly within a component type |
 | `outlier` | warn/info | A single element deviates significantly from its peers in a style property |
+| `component-inconsistency` | warn | Repeated sibling components differ structurally or in size, spacing, typography, or rounding |
+| `breadcrumb-inconsistency` | warn | Breadcrumb links or separators mix sizes, weights, glyphs, or spacing conventions |
 | `border-radius-sprawl` | warn | Too many distinct border-radius values used across the page |
 | `rounded-panel-overuse` | info | Rounded borders appear on most panel-like elements — may indicate overuse |
 
@@ -133,6 +172,34 @@ UXly produces a JSON result with:
 - **`analyses`** — raw data from each analysis pass (consistency, contrast, palette, tap targets, etc.)
 
 Results are available via the side panel UI or programmatically through `window.uxlyResult` when the script is injected directly.
+
+`contrastMethod` reports how contrast was evaluated. The extension and CLI normally
+return `masked-pixel-visible-viewport`; text outside the captured viewport uses
+the DOM-composited fallback. Exact full-page pixel coverage would require tiled,
+scrolling captures and special handling for fixed/sticky content.
+Animated images, video, canvas, or other content that changes between captures
+captures can introduce pixel noise; unmatched text keeps its DOM-derived result.
+
+## Demo regression suite
+
+`test-patterns.html` contains 38 deliberately bad visual patterns, matching good
+controls, and a separate palette/surface-token case. The contract for every case
+is listed in `demo-expectations.js` and run independently so one global finding
+cannot make an unrelated case pass.
+
+```bash
+node scripts/test-demo.mjs
+```
+
+The runner starts a local server and an isolated headless Chrome session, loads
+this directory as an unpacked extension, and verifies that it is enabled without
+manifest errors. Chrome for Testing or Chromium is recommended because branded
+Chrome can ignore unpacked-extension flags in headless mode; Playwright-installed
+Chrome for Testing builds are discovered automatically. The layered-opacity and
+foreground-gradient cases use real masked pixel captures; all GOOD cases also fail if
+they produce any non-informational finding other than the page-level token issues
+deliberately present in the demo stylesheet. Set `CHROME_PATH` if Chrome or
+Chromium is installed in a non-standard location.
 
 ## License
 

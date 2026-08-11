@@ -3,6 +3,9 @@
 
   // Remove previous overlay highlights
   document.querySelectorAll("[data-uxly-highlight]").forEach((el) => el.remove());
+  // IDs belong to one analysis pass. Reusing them after live DOM changes can
+  // create duplicates and point side-panel findings at the wrong element.
+  document.querySelectorAll("[data-uxly-id]").forEach((el) => el.removeAttribute("data-uxly-id"));
 
   const IGNORED_TAGS = new Set([
     "SCRIPT", "STYLE", "NOSCRIPT", "META", "LINK", "HEAD", "HTML", "BR", "HR",
@@ -24,10 +27,12 @@
   }
 
   let _uxlyIdCounter = 0;
+  const _uxlyAssignedElements = [];
   function getSelector(el) {
     // Stamp element with a unique ID for reliable lookup
     if (!el.hasAttribute("data-uxly-id")) {
       el.setAttribute("data-uxly-id", String(++_uxlyIdCounter));
+      _uxlyAssignedElements.push(el);
     }
     // Build a human-readable label (for display only)
     let label = el.tagName.toLowerCase();
@@ -104,13 +109,8 @@
     };
   }
 
-  // oklch → sRGB conversion (pure math, no DOM dependency)
-  function oklchToRgb(L, C, H) {
-    // oklch → oklab
-    const hRad = (H * Math.PI) / 180;
-    const a = C * Math.cos(hRad);
-    const b = C * Math.sin(hRad);
-    // oklab → linear RGB via LMS
+  // OKLab → sRGB conversion (pure math, no DOM dependency)
+  function oklabToRgb(L, a, b) {
     const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
     const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
     const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
@@ -129,18 +129,26 @@
     };
   }
 
+  function oklchToRgb(L, C, H) {
+    const hRad = (H * Math.PI) / 180;
+    return oklabToRgb(L, C * Math.cos(hRad), C * Math.sin(hRad));
+  }
+
   const _parseColorCache = new Map();
   function parseColor(str) {
     if (!str) return null;
-    let m = str.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/);
+    let m = str.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/);
     if (m) return { r: parseFloat(m[1]), g: parseFloat(m[2]), b: parseFloat(m[3]) };
-    m = str.match(/color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)/);
+    m = str.match(/^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)/);
     if (m) return { r: parseFloat(m[1]) * 255, g: parseFloat(m[2]) * 255, b: parseFloat(m[3]) * 255 };
+    // oklab(L a b) or oklab(L a b / alpha)
+    m = str.match(/^oklab\(\s*([\d.]+)\s+([-\d.]+)\s+([-\d.]+)/);
+    if (m) return oklabToRgb(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
     // oklch(L C H) or oklch(L C H / alpha)
-    m = str.match(/oklch\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)/);
+    m = str.match(/^oklch\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)/);
     if (m) return oklchToRgb(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
     // lab(L a b) or lab(L a b / alpha) — CIE Lab, L: 0-100
-    m = str.match(/lab\(\s*([\d.]+)\s+([-\d.]+)\s+([-\d.]+)/);
+    m = str.match(/^lab\(\s*([\d.]+)\s+([-\d.]+)\s+([-\d.]+)/);
     if (m) return labToRgb(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
     // Fallback: resolve via canvas for hsl, hwb, lab, lch, etc.
     if (_parseColorCache.has(str)) return _parseColorCache.get(str);
@@ -233,6 +241,22 @@
     return result;
   }
 
+  function getEffectiveTextColor(el, background) {
+    const colorValue = getComputedStyle(el).color;
+    const color = parseColor(colorValue);
+    if (!color) return null;
+
+    let alpha = parseAlpha(colorValue);
+    let current = el;
+    while (current && current !== document.documentElement) {
+      const opacity = parseFloat(getComputedStyle(current).opacity);
+      if (Number.isFinite(opacity)) alpha *= opacity;
+      current = current.parentElement;
+    }
+
+    return compositeOver(color, Math.max(0, Math.min(1, alpha)), background);
+  }
+
   // ─── Collect Elements ─────────────────────────────────────
 
   function collectElements() {
@@ -280,6 +304,11 @@
           zIndex: cs.zIndex,
           position: cs.position,
           display: cs.display,
+          gap: cs.gap,
+          alignItems: cs.alignItems,
+          justifyContent: cs.justifyContent,
+          flexDirection: cs.flexDirection,
+          opacity: cs.opacity,
         },
         selector: getSelector(el),
         scrollWidth: el.scrollWidth,
@@ -743,13 +772,16 @@
   function analyzeSpacing(elements) {
     const textEls = elements.filter((item) => {
       return ["p", "li", "td", "label", "h1", "h2", "h3", "h4", "h5", "h6", "div"].includes(item.tag) &&
-        item.el.childNodes.length > 0 && item.el.textContent.trim().length > 0;
+        hasDirectText(item.el) && item.el.textContent.trim().length > 0;
     });
     textEls.sort((a, b) => a.rect.top - b.rect.top);
 
     const issues = [];
     for (let i = 0; i < textEls.length - 1; i++) {
       const a = textEls[i], b = textEls[i + 1];
+      if (a.el.parentElement !== b.el.parentElement) continue;
+      const involvesHeading = /^h[1-6]$/.test(a.tag) || /^h[1-6]$/.test(b.tag);
+      if (!involvesHeading) continue;
       const xOverlap = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
       if (xOverlap < Math.min(a.rect.width, b.rect.width) * 0.5) continue;
       if (isAncestor(a.el, b.el) || isAncestor(b.el, a.el)) continue;
@@ -773,14 +805,15 @@
     const issues = [];
     for (const item of elements) {
       if (!hasDirectText(item.el)) continue;
+      if (item.el.closest('[aria-hidden="true"]')) continue;
       // Skip elements whose visible text is empty/whitespace (e.g. conditional-visibility placeholders)
       const visibleText = item.el.textContent.trim();
       if (!visibleText || visibleText.length === 0) continue;
       // Skip elements that are effectively invisible (near-zero dimensions)
       if (item.rect.width < 2 || item.rect.height < 2) continue;
-      const fg = parseColor(item.styles.color);
-      if (!fg) continue;
       const bg = getEffectiveBackgroundColor(item.el);
+      const fg = getEffectiveTextColor(item.el, bg);
+      if (!fg) continue;
       const ratio = contrastRatio(relativeLuminance(fg), relativeLuminance(bg));
       const fontSize = parseFloat(item.styles.fontSize);
       const fontWeight = parseInt(item.styles.fontWeight) || 400;
@@ -790,7 +823,9 @@
         issues.push({
           selector: item.selector, tag: item.tag,
           fontSize: item.styles.fontSize, fontWeight: item.styles.fontWeight,
-          fgColor: item.styles.color, bgColor: `rgb(${Math.round(bg.r)}, ${Math.round(bg.g)}, ${Math.round(bg.b)})`,
+          fgColor: `rgb(${Math.round(fg.r)}, ${Math.round(fg.g)}, ${Math.round(fg.b)})`,
+          cssFgColor: item.styles.color,
+          bgColor: `rgb(${Math.round(bg.r)}, ${Math.round(bg.g)}, ${Math.round(bg.b)})`,
           ratio: Math.round(ratio * 100) / 100, required, isLarge,
         });
       }
@@ -809,6 +844,15 @@
     let smallCount = 0; // 24-44px range
     for (const item of interactive) {
       if (item.rect.width <= 0 || item.rect.height <= 0) continue;
+      // WCAG's target-size criterion exempts inline links. Flex/grid layout can
+      // blockify such links, so identify them by the absence of a visual box.
+      if (item.tag === "a") {
+        const hasBox = !isTransparent(item.styles.backgroundColor) ||
+          (parseFloat(item.styles.borderTopWidth) > 0 && item.styles.borderTopStyle !== "none") ||
+          [item.styles.paddingTop, item.styles.paddingRight, item.styles.paddingBottom, item.styles.paddingLeft]
+            .some((value) => parseFloat(value) > 0);
+        if (!hasBox) continue;
+      }
       // Skip textareas and text inputs — they often auto-grow on focus/input
       if (item.tag === "textarea") continue;
       if (item.tag === "input" && (!item.el.type || item.el.type === "text" || item.el.type === "search" || item.el.type === "email" || item.el.type === "url")) {
@@ -1217,9 +1261,17 @@
         if (br >= Math.min(rect.width, rect.height) / 2 - 1) continue;
       }
 
-      // Determine context region for grouping
-      const landmark = el.closest("nav, header, footer, main, aside, section, [role=navigation], [role=banner], [role=contentinfo], table, [role=grid]");
-      const context = landmark ? (landmark.tagName.toLowerCase() + ":" + getSelector(landmark)) : "page";
+      // Use the nearest ancestor that actually groups multiple icons. A page-level
+      // landmark is too broad: unrelated toolbars and cards may intentionally use
+      // different icon sizes.
+      let contextElement = el.parentElement;
+      while (contextElement && contextElement !== document.body) {
+        if (contextElement.querySelectorAll("svg, img").length >= 2) break;
+        contextElement = contextElement.parentElement;
+      }
+      const context = contextElement && contextElement !== document.body
+        ? getSelector(contextElement)
+        : "page";
 
       icons.push({
         el, selector: getSelector(el),
@@ -1300,6 +1352,194 @@
     return { inconsistentWithinContext, misaligned };
   }
 
+  // ─── Analysis: Repeated Component Consistency ─────────────
+
+  function analyzeRepeatedComponents(elements) {
+    const issues = [];
+    const seenParents = new Set();
+
+    function isSeparator(el) {
+      const rect = el.getBoundingClientRect();
+      return !el.textContent.trim() && el.children.length === 0 &&
+        (rect.width <= 2 || rect.height <= 2);
+    }
+
+    function childrenOf(el) {
+      return Array.from(el.children).filter((child) => {
+        if (child.matches(".section-label, [data-uxly-highlight], #uxly-results")) return false;
+        const style = getComputedStyle(child);
+        if (style.display === "none" || style.visibility === "hidden") return false;
+        return !isSeparator(child);
+      });
+    }
+
+    function nodeKind(el) {
+      const rect = el.getBoundingClientRect();
+      const isNamedShape = el.matches("[class*='avatar'], [class*='circle']") &&
+        Math.abs(rect.width - rect.height) <= 2;
+      if (el.matches("svg, img") || isNamedShape) return "shape";
+      return el.tagName.toLowerCase();
+    }
+
+    function structure(el) {
+      return childrenOf(el).map(nodeKind).join(",");
+    }
+
+    function numeric(style, property) {
+      const value = parseFloat(style[property]);
+      return Number.isFinite(value) ? value : 0;
+    }
+
+    function range(values) {
+      return Math.max(...values) - Math.min(...values);
+    }
+
+    function describeDifferences(nodes, pathLabel, reasons) {
+      if (nodes.length < 3) return;
+      const styles = nodes.map((node) => getComputedStyle(node));
+      const rects = nodes.map((node) => node.getBoundingClientRect());
+
+      const heightRange = range(rects.map((rect) => rect.height));
+      if (heightRange > 3) reasons.add(`${pathLabel} heights differ by ${Math.round(heightRange)}px`);
+
+      const shapeLike = nodes.every((node, index) => {
+        const rect = rects[index];
+        return nodeKind(node) === "shape" ||
+          (Math.abs(rect.width - rect.height) <= 2 && Math.max(rect.width, rect.height) <= 160);
+      });
+      if (shapeLike) {
+        const widthRange = range(rects.map((rect) => rect.width));
+        if (widthRange > 3) reasons.add(`${pathLabel} widths differ by ${Math.round(widthRange)}px`);
+      }
+
+      for (const property of ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"]) {
+        const values = styles.map((style) => numeric(style, property));
+        if (range(values) > 2) reasons.add(`${pathLabel} ${property} values differ`);
+      }
+
+      const fontSizes = styles.map((style) => numeric(style, "fontSize"));
+      if (range(fontSizes) > 1) reasons.add(`${pathLabel} font sizes differ`);
+
+      const fontWeights = new Set(styles.map((style) => style.fontWeight));
+      if (fontWeights.size > 2) reasons.add(`${pathLabel} uses ${fontWeights.size} font weights`);
+
+      const gaps = styles.map((style) => numeric(style, "gap"));
+      if (range(gaps) > 2) reasons.add(`${pathLabel} gaps differ`);
+
+      const alignments = new Set(styles.map((style) => style.alignItems));
+      if (alignments.size > 1) reasons.add(`${pathLabel} alignment differs`);
+
+      const radii = new Set(styles.map((style) => style.borderRadius));
+      if (radii.size > 1) {
+        const numericRadii = styles.map((style) => numeric(style, "borderRadius"));
+        if (range(numericRadii) > 2 || [...radii].some((value) => value.includes("%"))) {
+          reasons.add(`${pathLabel} corner radii differ`);
+        }
+      }
+    }
+
+    function collectPaths(root, maxDepth = 2) {
+      const paths = new Set([""]);
+      function visit(node, path, depth) {
+        if (depth >= maxDepth) return;
+        childrenOf(node).forEach((child, index) => {
+          const childPath = path ? `${path}.${index}` : String(index);
+          paths.add(childPath);
+          visit(child, childPath, depth + 1);
+        });
+      }
+      visit(root, "", 0);
+      return paths;
+    }
+
+    function nodeAtPath(root, path) {
+      if (!path) return root;
+      let node = root;
+      for (const part of path.split(".")) {
+        node = childrenOf(node)[Number(part)];
+        if (!node) return null;
+      }
+      return node;
+    }
+
+    for (const item of elements) {
+      const parent = item.el;
+      if (seenParents.has(parent)) continue;
+      seenParents.add(parent);
+      if (parent.matches("body, main, .main-content, .page-layout")) continue;
+
+      const directChildren = childrenOf(parent);
+      if (directChildren.length < 3 || directChildren.length > 20) continue;
+
+      const byTag = {};
+      for (const child of directChildren) {
+        (byTag[child.tagName] ||= []).push(child);
+      }
+      for (const group of Object.values(byTag)) {
+        if (group.length < 3) continue;
+        const reasons = new Set();
+
+        const structures = new Set(group.map(structure));
+        if (structures.size > 1) reasons.add("item structure differs");
+
+        const paths = new Set();
+        for (const node of group) {
+          for (const path of collectPaths(node)) paths.add(path);
+        }
+
+        for (const path of paths) {
+          const nodes = group.map((node) => nodeAtPath(node, path)).filter(Boolean);
+          if (nodes.length !== group.length) continue;
+          const kinds = new Set(nodes.map(nodeKind));
+          if (kinds.size > 1) {
+            reasons.add(`${path || "item"} element types differ`);
+            continue;
+          }
+          describeDifferences(nodes, path ? `child ${path}` : "item", reasons);
+        }
+
+        if (reasons.size > 0) {
+          issues.push({
+            parentSelector: getSelector(parent),
+            itemCount: group.length,
+            reasons: [...reasons],
+          });
+        }
+      }
+    }
+
+    return issues;
+  }
+
+  function analyzeBreadcrumbConsistency() {
+    const issues = [];
+    for (const nav of document.querySelectorAll("nav")) {
+      const links = Array.from(nav.children).filter((child) => child.tagName === "A");
+      if (links.length < 3) continue;
+
+      const linkSizes = new Set(links.map((link) => getComputedStyle(link).fontSize));
+      const linkWeights = new Set(links.map((link) => getComputedStyle(link).fontWeight));
+      const separators = Array.from(nav.children).filter((child, index, all) =>
+        child.tagName !== "A" && index > 0 && index < all.length - 1
+      );
+      const separatorGlyphs = new Set(separators.map((separator) => separator.textContent.trim()));
+      const separatorMargins = new Set(separators.map((separator) => {
+        const style = getComputedStyle(separator);
+        return `${style.marginLeft}/${style.marginRight}`;
+      }));
+
+      const reasons = [];
+      if (linkSizes.size > 1) reasons.push("link font sizes differ");
+      if (linkWeights.size > 2) reasons.push("link font weights differ");
+      if (separatorGlyphs.size > 1) reasons.push("separator glyphs differ");
+      if (separatorMargins.size > 1) reasons.push("separator spacing differs");
+      if (reasons.length > 0) {
+        issues.push({ selector: getSelector(nav), reasons });
+      }
+    }
+    return issues;
+  }
+
   // ─── Analysis: Nested Scrolling ───────────────────────────
 
   function analyzeNestedScrolling(elements) {
@@ -1341,13 +1581,18 @@
       const hasBg = !isTransparent(s.backgroundColor);
       if (!hasBorder && !hasBg) continue;
 
-      // Must contain direct text (not just text in descendants)
-      if (!hasDirectText(item.el)) continue;
+      // Flex banners commonly wrap their text in a span. Treat a direct textual
+      // child as content too, while avoiding deep card/layout wrappers.
+      const directTextChild = Array.from(item.el.children).find((child) =>
+        !["BUTTON", "A", "INPUT", "SELECT", "TEXTAREA", "SVG"].includes(child.tagName) &&
+        hasDirectText(child)
+      );
+      if (!hasDirectText(item.el) && !directTextChild) continue;
       // Skip tiny elements, inline tags, and form controls
       if (item.rect.width < 60 || item.rect.height < 20) continue;
       if (["span", "a", "button", "input", "select", "textarea", "label", "th", "td", "li", "table", "nav"].includes(item.tag)) continue;
       // Skip flex/grid containers whose children are interactive elements with their own padding (toolbars, nav bars)
-      if ((s.display === "flex" || s.display === "inline-flex" || s.display === "grid") && !hasDirectText(item.el)) {
+      if (s.display === "flex" || s.display === "inline-flex" || s.display === "grid") {
         const children = Array.from(item.el.children);
         const allInteractive = children.length > 0 && children.every(c =>
           ["A", "BUTTON", "INPUT", "SELECT"].includes(c.tagName) || c.getAttribute("role") === "button"
@@ -1365,7 +1610,9 @@
       const pr = parseFloat(s.paddingRight) || 0;
       const pb = parseFloat(s.paddingBottom) || 0;
       const pl = parseFloat(s.paddingLeft) || 0;
-      const fontSize = parseFloat(s.fontSize) || 14;
+      const fontSize = directTextChild
+        ? parseFloat(getComputedStyle(directTextChild).fontSize) || 14
+        : parseFloat(s.fontSize) || 14;
 
       // Padding should be at least ~50% of font size on all sides for comfortable reading
       const minPadding = Math.max(6, fontSize * 0.5);
@@ -1409,8 +1656,6 @@
       if (el.getAttribute("aria-label")) continue;
       if (el.getAttribute("aria-labelledby")) continue;
       if (el.getAttribute("title")) continue;
-      // Placeholder serves as a visible label for simple forms
-      if (el.getAttribute("placeholder")) continue;
 
       issues.push({
         selector: item.selector, tag: item.tag,
@@ -2222,7 +2467,10 @@
         const nonTransparent = variants.filter((v) => !isTransparent(v.value));
         const isColorProp = prop.toLowerCase().includes("color") || prop === "backgroundColor";
 
-        if (isColorProp && nonTransparent.length >= 2) {
+        // Generic text spans carry many intentional semantic/status colors.
+        // Only compare colors when this component role declares that property
+        // as a constrained design-system variant.
+        if (isColorProp && Object.hasOwn(expected, prop) && nonTransparent.length >= 2) {
           const parsed = nonTransparent.map((v) => ({ ...v, rgb: parseColor(v.value) })).filter((v) => v.rgb);
           for (let i = 0; i < parsed.length; i++) {
             for (let j = i + 1; j < parsed.length; j++) {
@@ -2316,8 +2564,9 @@
         const isVisualProp = o.prop === "backgroundColor" || o.prop === "borderRadius" || o.prop === "boxShadow";
         const isColorProp = o.prop === "color" || o.prop === "backgroundColor";
         const isInteractiveRole = role.includes("button") || role.includes("link") || role === "tab";
-        if (isTextGroup && isVisualProp) {
-          // Skip — single text element with different bg/radius is a badge or accent
+        if (isTextGroup && (isVisualProp || isColorProp)) {
+          // Skip — a single text color/background/radius is commonly a semantic
+          // status, destructive action, badge, or other intentional accent.
         } else if (isInteractiveRole && isColorProp) {
           // Skip — single button/link/tab with different color is likely active/selected state
         } else {
@@ -2345,26 +2594,28 @@
 
     // ── Spacing ──
     const spacing = analyses.spacing;
+    for (const issue of spacing.slice(0, 5)) {
+      findings.push({ severity: "warn", category: "cramped-text",
+        message: `"${issue.elementA.selector}" (${issue.elementA.fontSize}) and "${issue.elementB.selector}" (${issue.elementB.fontSize}) are only ${issue.gap}px apart. Need at least ${Math.round(issue.avgFontSize * 0.5)}px.` });
+    }
     if (spacing.length > 5) {
       findings.push({ severity: "warn", category: "cramped-text",
-        message: `${spacing.length} pairs of text blocks are too close together relative to font size. Add more vertical margin.` });
-    }
-    for (const issue of spacing.slice(0, 3)) {
-      findings.push({ severity: "info", category: "cramped-text-detail",
-        message: `"${issue.elementA.selector}" (${issue.elementA.fontSize}) and "${issue.elementB.selector}" (${issue.elementB.fontSize}) are only ${issue.gap}px apart. Need at least ${Math.round(issue.avgFontSize * 0.5)}px.` });
+        message: `${spacing.length - 5} more heading/text pairs are too close together.` });
     }
 
     // ── Color palette (dedupe near-identical colors) ──
-    const colorList = [];
+    const rawColors = new Set();
     for (const item of elements) {
       for (const cStr of [item.styles.color, item.styles.backgroundColor]) {
-        if (!cStr || isTransparent(cStr)) continue;
-        const rgb = parseColor(cStr);
-        if (!rgb) continue;
-        // Check if this color is near-identical to one already collected
-        const isDupe = colorList.some((existing) => colorDistance(existing, rgb) < 10);
-        if (!isDupe) colorList.push(rgb);
+        if (cStr && !isTransparent(cStr)) rawColors.add(cStr);
       }
+    }
+    const colorList = [];
+    for (const cStr of rawColors) {
+      const rgb = parseColor(cStr);
+      if (!rgb || ![rgb.r, rgb.g, rgb.b].every(Number.isFinite)) continue;
+      const isDupe = colorList.some((existing) => colorDistance(existing, rgb) < 10);
+      if (!isDupe) colorList.push(rgb);
     }
     // Raise threshold if charts are present — charts legitimately use many data-series colors
     const hasCharts = analyses.charts && analyses.charts.length > 0;
@@ -2602,6 +2853,22 @@
       }
     }
 
+    // ── Repeated Components ──
+    for (const component of analyses.repeatedComponents.slice(0, 8)) {
+      findings.push({ severity: "warn", category: "component-inconsistency",
+        message: `"${component.parentSelector}" contains ${component.itemCount} repeated items with inconsistent structure or styling: ${component.reasons.slice(0, 4).join("; ")}.` });
+    }
+    if (analyses.repeatedComponents.length > 8) {
+      findings.push({ severity: "warn", category: "component-inconsistency",
+        message: `${analyses.repeatedComponents.length - 8} more repeated component groups are inconsistent.` });
+    }
+
+    // ── Breadcrumbs ──
+    for (const breadcrumb of analyses.breadcrumbs.slice(0, 3)) {
+      findings.push({ severity: "warn", category: "breadcrumb-inconsistency",
+        message: `"${breadcrumb.selector}" mixes breadcrumb conventions: ${breadcrumb.reasons.join("; ")}.` });
+    }
+
     // ── Nested Scrolling ──
     const nested = analyses.nestedScroll;
     for (const n of nested.slice(0, 3)) {
@@ -2827,6 +3094,8 @@
     zIndex: analyzeZIndex(elements),
     sectionSpacing: analyzeSectionSpacing(elements),
     icons: analyzeIconConsistency(),
+    repeatedComponents: analyzeRepeatedComponents(elements),
+    breadcrumbs: analyzeBreadcrumbConsistency(),
     nestedScroll: analyzeNestedScrolling(elements),
     labels: analyzeFormLabels(elements),
     crampedPadding: analyzeCrampedPadding(elements),
@@ -2869,6 +3138,7 @@
     title: document.title,
     timestamp: new Date().toISOString(),
     score,
+    contrastMethod: "dom-composited",
     totalElementsAnalyzed: elements.length,
     findings,
     consistency,
@@ -2899,34 +3169,86 @@
   if (typeof window !== 'undefined') window.uxlyResult = result;
 
   // ─── Pixel-based contrast refinement ────────────────────────
-  // Three-step workflow for accurate background color sampling:
-  //   1. Call window.uxlyHideText() — makes all text invisible so the screenshot shows only backgrounds
-  //   2. Take a screenshot externally (CDP, extension captureVisibleTab, etc.)
-  //   3. Call window.uxlyRestoreText() — restores text visibility
-  //   4. Call window.uxlyRefineWithScreenshot(dataUrl) — samples background pixels from the clean screenshot
+  // Normal/clean screenshots provide the rendered glyph and exact background.
+  // Black/white text renders provide a background-independent glyph mask, so
+  // low-contrast foreground gradients cannot disappear from the sample set.
 
   if (typeof window !== 'undefined') {
-    const _savedColors = new Map();
+    const _savedTextStyles = new Map();
+    const capturedTextProperties = [
+      "color", "text-shadow", "-webkit-text-fill-color", "text-decoration-color",
+      "background-image", "background-color",
+    ];
+
+    window.uxlySetTextCaptureMode = function(mode) {
+      if (!["clean", "black", "white"].includes(mode)) {
+        throw new Error(`Unknown UXly text capture mode: ${mode}`);
+      }
+      if (_savedTextStyles.size === 0) {
+        for (const item of elements) {
+          if (!hasDirectText(item.el)) continue;
+          const saved = {};
+          for (const property of capturedTextProperties) {
+            saved[property] = {
+              value: item.el.style.getPropertyValue(property),
+              priority: item.el.style.getPropertyPriority(property),
+            };
+          }
+          const computed = getComputedStyle(item.el);
+          saved.backgroundClippedText = computed.backgroundClip === "text" ||
+            computed.webkitBackgroundClip === "text";
+          _savedTextStyles.set(item.el, saved);
+        }
+      }
+
+      const forcedColor = mode === "clean" ? "transparent" :
+        mode === "black" ? "rgb(0, 0, 0)" : "rgb(255, 255, 255)";
+      for (const [el, saved] of _savedTextStyles) {
+        el.style.setProperty("color", forcedColor, "important");
+        el.style.setProperty("text-shadow", "none", "important");
+        el.style.setProperty("-webkit-text-fill-color", forcedColor, "important");
+        el.style.setProperty("text-decoration-color", forcedColor, "important");
+        if (saved.backgroundClippedText) {
+          el.style.setProperty("background-image", "none", "important");
+          el.style.setProperty("background-color", "transparent", "important");
+        }
+      }
+      return _savedTextStyles.size;
+    };
 
     window.uxlyHideText = function() {
-      _savedColors.clear();
-      for (const item of elements) {
-        if (!hasDirectText(item.el)) continue;
-        _savedColors.set(item.el, item.el.style.color);
-        item.el.style.color = 'transparent';
-      }
-      return _savedColors.size;
+      return window.uxlySetTextCaptureMode("clean");
+    };
+
+    window.uxlyMaskText = function(color) {
+      return window.uxlySetTextCaptureMode(color);
     };
 
     window.uxlyRestoreText = function() {
-      for (const [el, original] of _savedColors) {
-        el.style.color = original;
+      for (const [el, saved] of _savedTextStyles) {
+        for (const property of capturedTextProperties) {
+          const original = saved[property];
+          if (original.value) el.style.setProperty(property, original.value, original.priority);
+          else el.style.removeProperty(property);
+        }
       }
-      _savedColors.clear();
+      _savedTextStyles.clear();
     };
 
-    window.uxlyRefineWithScreenshot = async function(dataUrl) {
-      // 1. Load the clean (text-hidden) screenshot into a canvas
+    window.uxlyCleanup = function({ removeElementIds = false } = {}) {
+      window.uxlyRestoreText();
+      let removedIds = 0;
+      if (removeElementIds) {
+        for (const el of _uxlyAssignedElements) {
+          if (!el.isConnected || !el.hasAttribute("data-uxly-id")) continue;
+          el.removeAttribute("data-uxly-id");
+          removedIds++;
+        }
+      }
+      return { removedIds };
+    };
+
+    async function screenshotCanvas(dataUrl) {
       const img = new Image();
       await new Promise((resolve, reject) => {
         img.onload = resolve;
@@ -2938,57 +3260,126 @@
       canvas.height = img.height;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       ctx.drawImage(img, 0, 0);
+      return { canvas, ctx, pixels: ctx.getImageData(0, 0, canvas.width, canvas.height).data };
+    }
 
-      const dpr = window.devicePixelRatio || 1;
+    window.uxlyRefineWithScreenshots = async function(
+      normalDataUrl, cleanDataUrl, blackMaskDataUrl, whiteMaskDataUrl
+    ) {
+      const clean = await screenshotCanvas(cleanDataUrl);
+      const normal = normalDataUrl ? await screenshotCanvas(normalDataUrl) : null;
+      const blackMask = blackMaskDataUrl ? await screenshotCanvas(blackMaskDataUrl) : null;
+      const whiteMask = whiteMaskDataUrl ? await screenshotCanvas(whiteMaskDataUrl) : null;
+      const hasGlyphMask = !!(normal && blackMask && whiteMask &&
+        blackMask.canvas.width === clean.canvas.width &&
+        blackMask.canvas.height === clean.canvas.height &&
+        whiteMask.canvas.width === clean.canvas.width &&
+        whiteMask.canvas.height === clean.canvas.height);
+
       const vw = window.innerWidth;
       const vh = window.innerHeight;
+      const scaleX = clean.canvas.width / vw;
+      const scaleY = clean.canvas.height / vh;
 
-      // 2. Sample background color from the clean screenshot
+      function pixelAt(source, x, y) {
+        const px = Math.max(0, Math.min(source.canvas.width - 1, Math.round(x * scaleX)));
+        const py = Math.max(0, Math.min(source.canvas.height - 1, Math.round(y * scaleY)));
+        const offset = (py * source.canvas.width + px) * 4;
+        return { r: source.pixels[offset], g: source.pixels[offset + 1], b: source.pixels[offset + 2] };
+      }
+
       function sampleBackground(rect) {
-        // Sample a grid of points within the element — no text to worry about
-        const samplePoints = [];
-        const cols = 3, rows = 3;
-        for (let r = 0; r < rows; r++) {
-          for (let c = 0; c < cols; c++) {
-            const x = rect.left + (rect.width * (c + 0.5)) / cols;
-            const y = rect.top + (rect.height * (r + 0.5)) / rows;
-            samplePoints.push([x, y]);
+        const bgPixels = [];
+        for (let row = 0; row < 3; row++) {
+          for (let col = 0; col < 3; col++) {
+            const x = rect.left + (rect.width * (col + 0.5)) / 3;
+            const y = rect.top + (rect.height * (row + 0.5)) / 3;
+            if (x >= 0 && y >= 0 && x < vw && y < vh) bgPixels.push(pixelAt(clean, x, y));
           }
         }
-
-        const bgPixels = [];
-        for (const [x, y] of samplePoints) {
-          const px = Math.round(x * dpr);
-          const py = Math.round(y * dpr);
-          if (px < 0 || py < 0 || px >= canvas.width || py >= canvas.height) continue;
-          const data = ctx.getImageData(px, py, 1, 1).data;
-          bgPixels.push({ r: data[0], g: data[1], b: data[2] });
-        }
-
         if (bgPixels.length === 0) return null;
-
-        // Return the median color (by luminance) to handle gradient edges
         bgPixels.sort((a, b) => relativeLuminance(a) - relativeLuminance(b));
         return bgPixels[Math.floor(bgPixels.length / 2)];
       }
 
-      // 3. Re-analyze contrast for all text elements using pixel sampling
+      function directTextRects(el) {
+        const rects = [];
+        for (const node of el.childNodes) {
+          if (node.nodeType !== Node.TEXT_NODE || !node.textContent.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          rects.push(...Array.from(range.getClientRects()));
+          range.detach();
+        }
+        return rects;
+      }
+
+      function sampleRenderedPair(el) {
+        if (!normal) return null;
+        const candidates = [];
+        for (const rect of directTextRects(el)) {
+          const left = Math.max(0, Math.floor(rect.left));
+          const top = Math.max(0, Math.floor(rect.top));
+          const right = Math.min(vw, Math.ceil(rect.right));
+          const bottom = Math.min(vh, Math.ceil(rect.bottom));
+          const area = Math.max(1, (right - left) * (bottom - top));
+          const step = Math.max(1, Math.floor(Math.sqrt(area / 5000)));
+          for (let y = top; y < bottom; y += step) {
+            for (let x = left; x < right; x += step) {
+              const fg = pixelAt(normal, x, y);
+              const bg = pixelAt(clean, x, y);
+              const difference = Math.hypot(fg.r - bg.r, fg.g - bg.g, fg.b - bg.b);
+              let glyphSignal = difference;
+              if (hasGlyphMask) {
+                const black = pixelAt(blackMask, x, y);
+                const white = pixelAt(whiteMask, x, y);
+                glyphSignal = Math.hypot(white.r - black.r, white.g - black.g, white.b - black.b);
+              }
+              if (glyphSignal < 8) continue;
+              candidates.push({
+                fg, bg, difference, glyphSignal,
+                ratio: contrastRatio(relativeLuminance(fg), relativeLuminance(bg)),
+              });
+            }
+          }
+        }
+        if (candidates.length === 0) return null;
+        const maxSignal = Math.max(...candidates.map((candidate) => candidate.glyphSignal));
+        // Measure solid glyph interiors, not anti-aliased edge pixels. With the
+        // black/white mask this threshold is independent of foreground contrast.
+        const interiorThreshold = 0.9;
+        const interior = candidates.filter((candidate) => candidate.glyphSignal >= maxSignal * interiorThreshold);
+        return interior.reduce((worst, candidate) => candidate.ratio < worst.ratio ? candidate : worst);
+      }
+
       const newContrast = [];
+      let pairedElements = 0;
+      let maskedElements = 0;
+      let fallbackElements = 0;
       for (const item of elements) {
         if (!hasDirectText(item.el)) continue;
+        if (item.el.closest('[aria-hidden="true"]')) continue;
         const visibleText = item.el.textContent.trim();
         if (!visibleText) continue;
         if (item.rect.width < 2 || item.rect.height < 2) continue;
 
-        // Only check elements in the viewport
-        if (item.rect.bottom < 0 || item.rect.top > vh) continue;
-        if (item.rect.right < 0 || item.rect.left > vw) continue;
-
-        const fg = parseColor(item.styles.color);
-        if (!fg) continue;
-
-        const bg = sampleBackground(item.rect);
-        if (!bg) continue;
+        const inViewport = item.rect.bottom > 0 && item.rect.top < vh &&
+          item.rect.right > 0 && item.rect.left < vw;
+        let pair = inViewport ? sampleRenderedPair(item.el) : null;
+        let fg, bg, source;
+        if (pair) {
+          ({ fg, bg } = pair);
+          source = hasGlyphMask ? "masked-pixel" : "paired-pixel";
+          pairedElements++;
+          if (hasGlyphMask) maskedElements++;
+        } else {
+          bg = inViewport ? sampleBackground(item.rect) : getEffectiveBackgroundColor(item.el);
+          if (!bg) continue;
+          fg = getEffectiveTextColor(item.el, bg);
+          if (!fg) continue;
+          source = inViewport ? "background-pixel-css-foreground" : "dom-composited-offscreen";
+          fallbackElements++;
+        }
 
         const ratio = contrastRatio(relativeLuminance(fg), relativeLuminance(bg));
         const fontSize = parseFloat(item.styles.fontSize);
@@ -3000,15 +3391,15 @@
           newContrast.push({
             selector: item.selector, tag: item.tag,
             fontSize: item.styles.fontSize, fontWeight: item.styles.fontWeight,
-            fgColor: item.styles.color,
-            bgColor: `rgb(${bg.r}, ${bg.g}, ${bg.b})`,
-            bgSource: "pixel-sampled",
+            fgColor: `rgb(${Math.round(fg.r)}, ${Math.round(fg.g)}, ${Math.round(fg.b)})`,
+            cssFgColor: item.styles.color,
+            bgColor: `rgb(${Math.round(bg.r)}, ${Math.round(bg.g)}, ${Math.round(bg.b)})`,
+            bgSource: source,
             ratio: Math.round(ratio * 100) / 100, required, isLarge,
           });
         }
       }
 
-      // 4. Rebuild findings with pixel-sampled contrast
       const refinedFindings = result.findings.filter(f => f.category !== "low-contrast");
       const palette = result.analyses.palette;
 
@@ -3039,15 +3430,18 @@
         }
         refinedFindings.push({
           severity: "error", category: "low-contrast",
-          message: `"${c.selector}" has contrast ratio ${c.ratio}:1 (requires ${c.required}:1 for ${c.isLarge ? "large" : "normal"} text). Foreground: ${c.fgColor}, background: ${c.bgColor} (pixel-sampled).${suggestion || " Increase the contrast to meet WCAG AA."}`,
+          message: `"${c.selector}" has contrast ratio ${c.ratio}:1 (requires ${c.required}:1 for ${c.isLarge ? "large" : "normal"} text). Foreground: ${c.fgColor}, background: ${c.bgColor} (${c.bgSource}).${suggestion || " Increase the contrast to meet WCAG AA."}`,
         });
       }
       if (newContrast.length > 5) {
         refinedFindings.push({
           severity: "error", category: "low-contrast",
-          message: `${newContrast.length - 5} more elements fail WCAG AA contrast requirements (pixel-sampled).`,
+          message: `${newContrast.length - 5} more elements fail WCAG AA contrast requirements.`,
         });
       }
+
+      const severityOrder = { error: 0, warn: 1, info: 2 };
+      refinedFindings.sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity]);
 
       // Update counts and score
       const findingCounts = { error: 0, warn: 0, info: 0 };
@@ -3058,12 +3452,20 @@
         findings: refinedFindings,
         summary: { ...result.summary, findingCounts },
         analyses: { ...result.analyses, contrast: newContrast },
-        contrastMethod: "pixel-sampled",
+        contrastMethod: normal ?
+          (hasGlyphMask ? "masked-pixel-visible-viewport" : "paired-pixel-visible-viewport") :
+          "background-pixel-visible-viewport",
+        contrastCoverage: { maskedElements, pairedElements, fallbackElements },
         score: computeScore(refinedFindings),
       };
 
       window.uxlyResult = refined;
       return refined;
+    };
+
+    // Backwards-compatible single-image entry point for external callers.
+    window.uxlyRefineWithScreenshot = function(cleanDataUrl) {
+      return window.uxlyRefineWithScreenshots(null, cleanDataUrl);
     };
   }
 

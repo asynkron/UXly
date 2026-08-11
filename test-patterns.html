@@ -4,7 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>UXly Test Patterns</title>
-  <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="demo-icons.js"></script>
+  <script src="demo-expectations.js"></script>
   <style>
     :root {
       /* Intentionally slightly off-wheel palette for UXly to detect */
@@ -1038,7 +1039,7 @@
       font-size: 14px;
     }
     .good-breadcrumbs a { color: #2563eb; text-decoration: none; }
-    .good-bc-sep { color: #94a3b8; }
+    .good-bc-sep { color: #64748b; }
     .good-bc-current { color: #1e293b; font-weight: 600; }
 
     /* BAD 28: Inconsistent breadcrumbs */
@@ -1102,7 +1103,7 @@
       display: flex; gap: 0; border-bottom: 2px solid #e2e8f0; margin-bottom: 32px;
     }
     .good-tab-btn {
-      padding: 10px 20px; font-size: 14px; font-weight: 500; color: #64748b;
+      padding: 10px 20px; font-size: 14px; font-weight: 500; color: #475569;
       background: none; border: none; border-bottom: 2px solid transparent;
       margin-bottom: -2px; cursor: pointer; font-family: inherit;
     }
@@ -1139,12 +1140,12 @@
     .good-step {
       display: flex; flex-direction: column; align-items: center; gap: 6px;
     }
-    .good-step span { font-size: 12px; color: #64748b; font-weight: 500; }
+    .good-step span { font-size: 12px; color: #475569; font-weight: 500; }
     .good-step.done span { color: #2563eb; }
     .good-step-circle {
       width: 32px; height: 32px; border-radius: 50%; border: 2px solid #e2e8f0;
       display: flex; align-items: center; justify-content: center;
-      font-size: 13px; font-weight: 700; color: #94a3b8; background: #fff;
+      font-size: 13px; font-weight: 700; color: #475569; background: #fff;
     }
     .good-step-circle.done { background: #2563eb; color: #fff; border-color: #2563eb; }
     .good-step-line { flex: 1; height: 2px; background: #e2e8f0; margin: 0 8px; align-self: flex-start; margin-top: 16px; }
@@ -1178,19 +1179,60 @@
     /* GOOD: Stacked transparent layers */
     .good-layers { margin-bottom: 32px; }
     .good-layer-base {
-      background: #1e293b; border-radius: 8px; padding: 4px;
+      background-color: #1e293b;
+      background-image:
+        radial-gradient(circle at 75% 25%, rgba(59,130,246,0.35), transparent 38%),
+        linear-gradient(135deg, #0f172a, #334155);
+      border-radius: 8px; padding: 4px;
     }
     .good-layer-overlay {
       background: rgba(255,255,255,0.12); border-radius: 6px; padding: 20px;
     }
-    .good-layer-overlay p { color: #e2e8f0; font-size: 14px; }
+    .good-layer-overlay p { color: rgba(255,255,255,0.92); font-size: 14px; }
 
     /* BAD 33: Stacked transparent layers with bad contrast */
     .bad-layers { margin-bottom: 32px; }
-    .bad-layer-base { background: #cbd5e1; border-radius: 8px; padding: 4px; }
+    .bad-layer-base {
+      background-color: #cbd5e1;
+      background-image:
+        radial-gradient(circle at 30% 50%, rgba(255,255,255,0.8), transparent 35%),
+        linear-gradient(120deg, #cbd5e1, #f8fafc 55%, #94a3b8);
+      border-radius: 8px; padding: 4px;
+    }
     .bad-layer-mid { background: rgba(255,255,255,0.4); border-radius: 6px; padding: 4px; }
     .bad-layer-top { background: rgba(255,255,255,0.3); border-radius: 4px; padding: 16px; }
-    .bad-layer-top p { color: #e2e8f0; font-size: 14px; }
+    .bad-layer-top p { color: rgba(226,232,240,0.65); font-size: 14px; }
+
+    /* BAD 36: Foreground and background gradients intersect at low contrast */
+    .bad-gradient-contrast {
+      margin-bottom: 32px; padding: 24px; border-radius: 8px;
+      background: linear-gradient(90deg, #111827, #f8fafc);
+    }
+    .bad-gradient-contrast p {
+      margin: 0; font-size: 16px; font-weight: 700;
+      color: transparent; -webkit-text-fill-color: transparent;
+      background: linear-gradient(90deg, #ffffff 0 42%, #f8fafc 58% 100%);
+      background-clip: text; -webkit-background-clip: text;
+    }
+
+    /* BAD 37: Accidental near-miss colors in one component variant */
+    .bad-near-color-row { display: flex; gap: 12px; margin-bottom: 32px; }
+    .bad-near-color-row button {
+      border: 0; border-radius: 6px; padding: 10px 16px;
+      color: #fff; font: 600 14px/1.2 inherit;
+    }
+    .bad-near-color-a { background: #2563eb; }
+    .bad-near-color-b { background: #2663eb; }
+
+    /* BAD 38: More independent colors than a coherent UI palette needs */
+    .bad-color-sprawl {
+      display: grid; grid-template-columns: repeat(8, 1fr); gap: 8px;
+      margin-bottom: 32px;
+    }
+    .bad-color-sprawl span {
+      display: block; height: 28px; border-radius: 4px;
+      background: hsl(calc(var(--color-index) * 15deg) 72% 48%);
+    }
 
     /* GOOD: Empty state */
     .good-empty-state {
@@ -1227,7 +1269,7 @@
     }
     .good-dropdown-item:hover { background: #f1f5f9; }
     .good-dropdown-divider { height: 1px; background: #e2e8f0; margin: 4px 0; }
-    .good-dropdown-danger { color: #ef4444; }
+    .good-dropdown-danger { color: #b91c1c; }
 
     /* BAD 35: Inconsistent dropdown */
     .bad-dropdown {
@@ -1724,15 +1766,15 @@
       <span class="section-label good">GOOD: Consistent avatar + name list</span>
       <div class="good-avatar-list">
         <div class="good-avatar-row">
-          <div class="good-avatar" style="background:#3b82f6;">AJ</div>
+          <div class="good-avatar" style="background:#1d4ed8;">AJ</div>
           <div><div class="good-avatar-name">Alice Johnson</div><div class="good-avatar-role">Admin</div></div>
         </div>
         <div class="good-avatar-row">
-          <div class="good-avatar" style="background:#22c55e;">BS</div>
+          <div class="good-avatar" style="background:#15803d;">BS</div>
           <div><div class="good-avatar-name">Bob Smith</div><div class="good-avatar-role">Editor</div></div>
         </div>
         <div class="good-avatar-row">
-          <div class="good-avatar" style="background:#f59e0b;">CD</div>
+          <div class="good-avatar" style="background:#a1420b;">CD</div>
           <div><div class="good-avatar-name">Carol Davis</div><div class="good-avatar-role">Viewer</div></div>
         </div>
       </div>
@@ -1792,11 +1834,11 @@
       <span class="section-label good">GOOD: Consistent breadcrumbs</span>
       <nav class="good-breadcrumbs">
         <a href="#">Home</a>
-        <span class="good-bc-sep">/</span>
+        <span class="good-bc-sep" aria-hidden="true">/</span>
         <a href="#">Products</a>
-        <span class="good-bc-sep">/</span>
+        <span class="good-bc-sep" aria-hidden="true">/</span>
         <a href="#">Electronics</a>
-        <span class="good-bc-sep">/</span>
+        <span class="good-bc-sep" aria-hidden="true">/</span>
         <span class="good-bc-current">Laptop Pro 16</span>
       </nav>
 
@@ -2000,6 +2042,37 @@
         </div>
       </div>
 
+      <!-- ═══ BAD 36: Foreground gradient merges into background gradient ═══ -->
+      <span class="section-label bad">BAD: Foreground gradient disappears into background gradient</span>
+      <div class="bad-gradient-contrast">
+        <p>The right side of this gradient text disappears into its background.</p>
+      </div>
+
+      <!-- ═══ BAD 37: Near-identical colors in one button variant ═══ -->
+      <span class="section-label bad">BAD: Near-identical button colors</span>
+      <div class="bad-near-color-row">
+        <button class="bad-near-color-a">Save changes</button>
+        <button class="bad-near-color-a">Save draft</button>
+        <button class="bad-near-color-b">Save copy</button>
+      </div>
+
+      <!-- ═══ BAD 38: Unconstrained color sprawl ═══ -->
+      <span class="section-label bad">BAD: Unconstrained color sprawl</span>
+      <div class="bad-color-sprawl">
+        <span style="--color-index:0"></span><span style="--color-index:1"></span>
+        <span style="--color-index:2"></span><span style="--color-index:3"></span>
+        <span style="--color-index:4"></span><span style="--color-index:5"></span>
+        <span style="--color-index:6"></span><span style="--color-index:7"></span>
+        <span style="--color-index:8"></span><span style="--color-index:9"></span>
+        <span style="--color-index:10"></span><span style="--color-index:11"></span>
+        <span style="--color-index:12"></span><span style="--color-index:13"></span>
+        <span style="--color-index:14"></span><span style="--color-index:15"></span>
+        <span style="--color-index:16"></span><span style="--color-index:17"></span>
+        <span style="--color-index:18"></span><span style="--color-index:19"></span>
+        <span style="--color-index:20"></span><span style="--color-index:21"></span>
+        <span style="--color-index:22"></span><span style="--color-index:23"></span>
+      </div>
+
       <!-- ═══ GOOD: Consistent empty states ═══ -->
       <span class="section-label good">GOOD: Consistent empty state</span>
       <div class="good-empty-state">
@@ -2093,6 +2166,9 @@
   </div>
 
   <script>
+    // Query with ?case=<id> to run one contract case without unrelated patterns.
+    window.uxlyPrepareDemoCase();
+
     // Initialize Lucide icons first
     lucide.createIcons();
 
@@ -2113,7 +2189,7 @@
 
     function showResults(result) {
       const panel = document.getElementById('uxly-results');
-      panel.style.display = 'block';
+      panel.style.display = new URLSearchParams(location.search).has('case') ? 'none' : 'block';
 
       // Summary
       const fc = result.summary.findingCounts || {};
