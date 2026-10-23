@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join, normalize, resolve } from "node:path";
 import { CdpClient, evaluate, findChromium, launchChromium, waitForProcessExit } from "../lib/cdp.mjs";
@@ -83,6 +83,36 @@ try {
   assert.ok(report.findings.some((finding) => finding.category === "low-contrast"));
   console.log("PASS cli-analyze-json-and-threshold");
 
+  const fixtureDirectory = await mkdtemp(join(tmpdir(), "uxly-cli-oklch-"));
+  try {
+    const fixturePath = join(fixtureDirectory, "oklch.html");
+    const outputPath = join(fixtureDirectory, "reports", "oklch.json");
+    await writeFile(fixturePath, `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>OKLCH contrast</title>
+<style>
+  body { margin: 48px; background: white; font-family: sans-serif; }
+  p { color: oklch(0.9 0.1 180); font-size: 16px; line-height: 1.5; }
+</style></head><body><p id="oklch-text">Low contrast OKLCH text</p></body></html>`);
+    const local = await runCli([
+      "analyze", fixturePath,
+      "--no-screenshots",
+      "--json",
+      "--output", outputPath,
+      "--fail-on", "error",
+    ]);
+    assert.equal(local.code, 1, local.stderr || local.stdout);
+    assert.equal(local.stderr, "");
+    const localReport = JSON.parse(local.stdout);
+    const contrast = localReport.analyses.contrast.find((entry) => entry.tag === "p");
+    assert.ok(contrast, "DOM analysis must detect low-contrast OKLCH text");
+    assert.ok(Number.isFinite(contrast.ratio) && contrast.ratio > 1 && contrast.ratio < 1.4);
+    assert.ok(localReport.findings.some((finding) => finding.category === "low-contrast"));
+    assert.deepEqual(JSON.parse(await readFile(outputPath, "utf8")), localReport);
+    console.log("PASS cli-local-file-output-and-oklch-contrast");
+  } finally {
+    await rm(fixtureDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+
   const profileDirectory = await mkdtemp(join(tmpdir(), "uxly-cli-cdp-"));
   let launched;
   let cdp;
@@ -131,4 +161,4 @@ try {
   server.close();
 }
 
-console.log("4/4 CLI contracts passed.");
+console.log("5/5 CLI contracts passed.");

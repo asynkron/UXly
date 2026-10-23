@@ -1,10 +1,8 @@
 (function uxlyAnalyze() {
   "use strict";
 
-  // Remove previous overlay highlights
-  document.querySelectorAll("[data-uxly-highlight]").forEach((el) => el.remove());
   // IDs belong to one analysis pass. Reusing them after live DOM changes can
-  // create duplicates and point side-panel findings at the wrong element.
+  // create duplicates and point report findings at the wrong element.
   document.querySelectorAll("[data-uxly-id]").forEach((el) => el.removeAttribute("data-uxly-id"));
 
   const IGNORED_TAGS = new Set([
@@ -129,7 +127,7 @@
     };
   }
 
-  function oklchToRgb(L, C, H) {
+  function oklchToRgbColor(L, C, H) {
     const hRad = (H * Math.PI) / 180;
     return oklabToRgb(L, C * Math.cos(hRad), C * Math.sin(hRad));
   }
@@ -146,7 +144,7 @@
     if (m) return oklabToRgb(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
     // oklch(L C H) or oklch(L C H / alpha)
     m = str.match(/^oklch\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)/);
-    if (m) return oklchToRgb(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
+    if (m) return oklchToRgbColor(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
     // lab(L a b) or lab(L a b / alpha) — CIE Lab, L: 0-100
     m = str.match(/^lab\(\s*([\d.]+)\s+([-\d.]+)\s+([-\d.]+)/);
     if (m) return labToRgb(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
@@ -1251,7 +1249,6 @@
     for (const el of iconEls) {
       // Skip SVGs nested inside other SVGs (chart sub-elements)
       if (el.tagName === "svg" && el.parentElement && el.parentElement.closest("svg")) continue;
-      if (el.closest("[data-uxly-highlight]")) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1 || rect.width > 32 || rect.height > 32) continue;
       // Skip images that look like avatars (circular, square aspect ratio)
@@ -1366,7 +1363,7 @@
 
     function childrenOf(el) {
       return Array.from(el.children).filter((child) => {
-        if (child.matches(".section-label, [data-uxly-highlight], #uxly-results")) return false;
+        if (child.matches(".section-label, #uxly-results")) return false;
         const style = getComputedStyle(child);
         if (style.display === "none" || style.visibility === "hidden") return false;
         return !isSeparator(child);
@@ -2078,7 +2075,6 @@
     const seenColors = new Set();
     const bodyEls = document.body.querySelectorAll("*");
     for (const el of bodyEls) {
-      if (el.closest("[data-uxly-highlight]")) continue;
       const s = getComputedStyle(el);
       for (const prop of ["backgroundColor", "color", "borderTopColor"]) {
         const val = s[prop];

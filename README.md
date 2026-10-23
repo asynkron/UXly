@@ -2,7 +2,7 @@
 
 # UXly — UI Consistency Inspector
 
-A browser-rendered UI consistency analyzer for humans, agents, and CI. UXly scans live DOM elements, computed styles, CSS variables, layout geometry, and captured pixels to surface visual defects that are hard to catch by eye. It is available as a command-line tool and as a Chrome side panel.
+A command-line UI consistency analyzer for humans, agents, and CI. UXly renders pages in Chromium and scans live DOM elements, computed styles, CSS variables, layout geometry, and captured pixels to surface visual defects that are hard to catch by eye.
 
 ## Agent and CLI usage
 
@@ -36,13 +36,6 @@ written only to stdout; operational errors go to stderr. The result includes
 coverage, viewport, and elapsed time. Exit code `1` means a requested `--fail-on`
 threshold was reached; operational and usage failures return `2`.
 
-## Chrome extension installation
-
-1. Clone this repo
-2. Open `chrome://extensions/` and enable **Developer mode**
-3. Click **Load unpacked** and select the `uxly` directory
-4. Click the UXly icon or open the side panel to analyze any page
-
 ## Feature Groups
 
 ### Color & Palette
@@ -73,8 +66,8 @@ Analyzes CSS custom properties for background/surface tokens (`--bg-*`, `--surfa
 
 ### Contrast & Accessibility
 
-WCAG 2.1 AA compliance checks with palette-aware fix suggestions. The CLI and
-extension capture the visible viewport normally, without text, with black text,
+WCAG 2.1 AA compliance checks with palette-aware fix suggestions. The CLI
+captures the visible viewport normally, without text, with black text,
 and with white text. Normal/clean pixels provide the rendered foreground and
 fully composited background. Black/white pixels provide a background-independent
 glyph mask, so even foreground gradients that disappear into background gradients
@@ -171,14 +164,14 @@ UXly produces a JSON result with:
 - **`findings`** — array of `{ severity, category, message }` objects
 - **`analyses`** — raw data from each analysis pass (consistency, contrast, palette, tap targets, etc.)
 
-Results are available via the side panel UI or programmatically through `window.uxlyResult` when the script is injected directly.
+Use `--json` for the report on stdout or `--output <path>` to save it to a file.
 
-`contrastMethod` reports how contrast was evaluated. The extension and CLI normally
-return `masked-pixel-visible-viewport`; text outside the captured viewport uses
+`contrastMethod` reports how contrast was evaluated. The CLI normally
+returns `masked-pixel-visible-viewport`; text outside the captured viewport uses
 the DOM-composited fallback. Exact full-page pixel coverage would require tiled,
 scrolling captures and special handling for fixed/sticky content.
 Animated images, video, canvas, or other content that changes between captures
-captures can introduce pixel noise; unmatched text keeps its DOM-derived result.
+can introduce pixel noise; unmatched text keeps its DOM-derived result.
 
 ## Demo regression suite
 
@@ -188,18 +181,18 @@ is listed in `demo-expectations.js` and run independently so one global finding
 cannot make an unrelated case pass.
 
 ```bash
-node scripts/test-demo.mjs
+npm run check
+npm test
 ```
 
-The runner starts a local server and an isolated headless Chrome session, loads
-this directory as an unpacked extension, and verifies that it is enabled without
-manifest errors. Chrome for Testing or Chromium is recommended because branded
-Chrome can ignore unpacked-extension flags in headless mode; Playwright-installed
-Chrome for Testing builds are discovered automatically. The layered-opacity and
-foreground-gradient cases use real masked pixel captures; all GOOD cases also fail if
-they produce any non-informational finding other than the page-level token issues
-deliberately present in the demo stylesheet. Set `CHROME_PATH` if Chrome or
-Chromium is installed in a non-standard location.
+The demo runner starts a local server and an isolated headless Chromium session,
+then injects the analyzer through CDP. Playwright-installed Chromium builds are
+discovered automatically. The layered-opacity and foreground-gradient cases use
+real masked pixel captures; all GOOD cases also fail if they produce any
+non-informational finding other than the page-level token issues deliberately
+present in the demo stylesheet. The CLI suite exercises help, usage errors,
+JSON reports, failure thresholds, DOM-only analysis, and existing-browser connections.
+Set `CHROME_PATH` if Chrome or Chromium is installed in a non-standard location.
 
 ## License
 

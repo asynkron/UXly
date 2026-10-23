@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join, normalize, resolve } from "node:path";
 import process from "node:process";
+import { analyzePage } from "../lib/analyze-page.mjs";
 import { CdpClient, evaluate, findChromium, launchChromium, waitForProcessExit } from "../lib/cdp.mjs";
 
 const repoRoot = resolve(new URL("..", import.meta.url).pathname);
@@ -46,84 +47,12 @@ async function waitForAnalysis(cdp, sessionId) {
   throw new Error("Timed out waiting for UXly analysis");
 }
 
-async function verifyExtensionLoaded(cdp, sessionId, expectedManifest) {
-  await cdp.send("Page.navigate", { url: "chrome://extensions" }, sessionId);
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    const extension = await evaluate(cdp, sessionId, `(() => {
-      const manager = document.querySelector("extensions-manager");
-      const list = manager?.shadowRoot?.querySelector("extensions-item-list");
-      const items = list?.shadowRoot?.querySelectorAll("extensions-item") || [];
-      return [...items].map(item => item.data).find(data => data?.name?.startsWith("UXly")) || null;
-    })()`);
-    if (extension) {
-      const activeDisableReason = Object.values(extension.disableReasons || {}).some(Boolean);
-      if (expectedManifest.manifest_version !== 3 ||
-          extension.version !== expectedManifest.version || extension.location !== "UNPACKED" ||
-          extension.state !== "ENABLED" || extension.path !== repoRoot ||
-          extension.manifestErrors?.length > 0 || activeDisableReason) {
-        throw new Error(`Unexpected loaded UXly manifest: ${JSON.stringify(extension)}`);
-      }
-      return extension;
-    }
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
-  }
-  const diagnostics = await evaluate(cdp, sessionId, `(() => {
-    const manager = document.querySelector("extensions-manager");
-    const list = manager?.shadowRoot?.querySelector("extensions-item-list");
-    return {
-      manager: !!manager,
-      list: !!list,
-      names: [...(list?.shadowRoot?.querySelectorAll("extensions-item") || [])].map(item => item.data?.name),
-      managerChildren: [...(manager?.shadowRoot?.children || [])].map(child => child.tagName),
-    };
-  })()`);
-  throw new Error(`Chrome did not load UXly as an unpacked extension: ${JSON.stringify(diagnostics)}`);
-}
-
-async function refineWithScreenshots(cdp, sessionId) {
-  const normal = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, sessionId);
-  let clean;
-  let blackMask;
-  let whiteMask;
-  try {
-    await evaluate(cdp, sessionId,
-      'window.uxlySetTextCaptureMode("clean"); new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
-      true
-    );
-    clean = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, sessionId);
-
-    await evaluate(cdp, sessionId,
-      'window.uxlySetTextCaptureMode("black"); new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
-      true
-    );
-    blackMask = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, sessionId);
-
-    await evaluate(cdp, sessionId,
-      'window.uxlySetTextCaptureMode("white"); new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
-      true
-    );
-    whiteMask = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true }, sessionId);
-  } finally {
-    await evaluate(cdp, sessionId, "window.uxlyRestoreText()");
-  }
-
-  const normalUrl = `data:image/png;base64,${normal.data}`;
-  const cleanUrl = `data:image/png;base64,${clean.data}`;
-  const blackMaskUrl = `data:image/png;base64,${blackMask.data}`;
-  const whiteMaskUrl = `data:image/png;base64,${whiteMask.data}`;
-  await evaluate(cdp, sessionId,
-    `window.uxlyRefineWithScreenshots(${JSON.stringify(normalUrl)}, ${JSON.stringify(cleanUrl)}, ${JSON.stringify(blackMaskUrl)}, ${JSON.stringify(whiteMaskUrl)}).then(() => true)`,
-    true
-  );
-}
-
 async function run() {
   const chromePath = await findChromium();
-  const manifest = JSON.parse(await readFile(join(repoRoot, "manifest.json"), "utf8"));
   const { server, port } = await startStaticServer();
   const profileDirectory = await mkdtemp(join(tmpdir(), "uxly-chrome-"));
   let chrome;
+  let cdp;
 
   try {
     const launched = await launchChromium({
@@ -131,13 +60,9 @@ async function run() {
       profileDirectory,
       width: 1000,
       height: 800,
-      extraArgs: [
-        `--disable-extensions-except=${repoRoot}`,
-        `--load-extension=${repoRoot}`,
-      ],
     });
     chrome = launched.process;
-    const cdp = new CdpClient(launched.webSocketUrl);
+    cdp = new CdpClient(launched.webSocketUrl);
     await cdp.ready();
 
     const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
@@ -151,9 +76,6 @@ async function run() {
       mobile: false,
     }, sessionId);
 
-    const loadedExtension = await verifyExtensionLoaded(cdp, sessionId, manifest);
-    console.log(`PASS extension-load — ${loadedExtension.name} ${loadedExtension.version}`);
-
     const baseUrl = `http://127.0.0.1:${port}/test-patterns.html`;
     await cdp.send("Page.navigate", { url: `${baseUrl}?case=tokens` }, sessionId);
     await waitForAnalysis(cdp, sessionId);
@@ -166,19 +88,13 @@ async function run() {
       await waitForAnalysis(cdp, sessionId);
 
       const screenshotCase = definition.id === "bad-33" || definition.id === "bad-36" || definition.id === "good-layers";
-      if (screenshotCase) {
-        await refineWithScreenshots(cdp, sessionId);
-      }
-
-      const actual = await evaluate(cdp, sessionId, `(() => {
-        const result = window.uxlyResult;
-        return {
-          categories: [...new Set(result.findings.map(finding => finding.category))],
-          contrastMethod: result.contrastMethod,
-          contrastCoverage: result.contrastCoverage,
-          findings: result.findings.map(finding => ({ severity: finding.severity, category: finding.category, message: finding.message })),
-        };
-      })()`);
+      const result = await analyzePage(cdp, sessionId, { screenshots: screenshotCase });
+      const actual = {
+        categories: [...new Set(result.findings.map((finding) => finding.category))],
+        contrastMethod: result.contrastMethod,
+        contrastCoverage: result.contrastCoverage,
+        findings: result.findings.map((finding) => ({ severity: finding.severity, category: finding.category, message: finding.message })),
+      };
 
       const missing = definition.allOf.filter((category) => !actual.categories.includes(category));
       const unexpected = definition.noneOf.filter((category) => actual.categories.includes(category));
@@ -215,6 +131,7 @@ async function run() {
     await waitForProcessExit(chrome);
   } finally {
     server.close();
+    cdp?.close();
     if (chrome && chrome.exitCode === null) chrome.kill("SIGTERM");
     await waitForProcessExit(chrome);
     await rm(profileDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
