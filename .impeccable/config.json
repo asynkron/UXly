@@ -1,0 +1,71 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "low-contrast",
+        "value": "*",
+        "files": [
+          "test-patterns.html"
+        ],
+        "createdAt": "2026-12-29T21:21:24.681Z",
+        "reason": "Agent: UXly regression examples deliberately include faint text, low-contrast controls, and layered backgrounds."
+      },
+      {
+        "rule": "gradient-text",
+        "value": "*",
+        "files": [
+          "test-patterns.html"
+        ],
+        "createdAt": "2026-12-29T21:21:24.889Z",
+        "reason": "Agent: bad-36 tests intersecting foreground and background gradients with the rendered glyph mask."
+      },
+      {
+        "rule": "tiny-text",
+        "value": "*",
+        "files": [
+          "test-patterns.html"
+        ],
+        "createdAt": "2026-12-29T21:21:25.122Z",
+        "reason": "Agent: the typography and cramped-content fixtures include 10px and 11px examples."
+      },
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "test-patterns.html"
+        ],
+        "createdAt": "2026-12-29T21:29:22.860Z",
+        "reason": "Agent: bad-alert-c in bad-27 intentionally differs from the adjacent alerts with a 4px left border."
+      },
+      {
+        "rule": "tight-leading",
+        "value": "*",
+        "files": [
+          "test-patterns.html"
+        ],
+        "createdAt": "2026-12-29T21:29:23.014Z",
+        "reason": "Agent: bad-16 requires multiline text with 1.0 and 1.1 line heights to exercise tight-line-height."
+      },
+      {
+        "rule": "all-caps-body",
+        "value": "*",
+        "files": [
+          "test-patterns.html"
+        ],
+        "createdAt": "2026-12-29T21:29:23.182Z",
+        "reason": "Agent: uppercase GOOD and BAD case markers label the examples. The runner removes these labels before analysis."
+      },
+      {
+        "rule": "flat-type-hierarchy",
+        "value": "*",
+        "files": [
+          "test-patterns.html"
+        ],
+        "createdAt": "2026-12-29T21:29:23.418Z",
+        "reason": "Agent: page-wide type ratios mix unrelated examples, including deliberately inconsistent heading sizes in bad-04. The tests render each case in isolation."
+      }
+    ]
+  }
+}

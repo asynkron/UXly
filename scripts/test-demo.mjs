@@ -7,6 +7,7 @@ import { extname, join, normalize, resolve } from "node:path";
 import process from "node:process";
 import { analyzePage } from "../lib/analyze-page.mjs";
 import { CdpClient, evaluate, findChromium, launchChromium, waitForProcessExit } from "../lib/cdp.mjs";
+import { testCalibration } from "./calibration.mjs";
 
 const repoRoot = resolve(new URL("..", import.meta.url).pathname);
 
@@ -127,6 +128,7 @@ async function run() {
       process.exitCode = 1;
     }
 
+    await testCalibration(cdp, sessionId);
     await cdp.send("Browser.close").catch(() => {});
     await waitForProcessExit(chrome);
   } finally {

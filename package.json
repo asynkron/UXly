@@ -15,9 +15,10 @@
   ],
   "scripts": {
     "uxly": "node ./bin/uxly.mjs",
-    "check": "node --check content.js && node --check demo-icons.js && node --check demo-expectations.js && node --check bin/uxly.mjs && node --check lib/cdp.mjs && node --check lib/analyze-page.mjs && node --check scripts/test-demo.mjs && node --check scripts/test-cli.mjs",
+    "check": "node --check content.js && node --check demo-icons.js && node --check demo-expectations.js && node --check bin/uxly.mjs && node --check lib/cdp.mjs && node --check lib/analyze-page.mjs && node --check scripts/test-demo.mjs && node --check scripts/calibration.mjs && node --check scripts/reading-cases.mjs && node --check scripts/commerce-cases.mjs && node --check scripts/test-sites.mjs && node --check scripts/test-cli.mjs",
     "test": "npm run test:demo && npm run test:cli",
     "test:demo": "node scripts/test-demo.mjs",
+    "test:sites": "node scripts/test-sites.mjs",
     "test:cli": "node scripts/test-cli.mjs"
   },
   "engines": {

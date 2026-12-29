@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { analyzePage, settleDocument } from "../lib/analyze-page.mjs";
+import { readingCases } from "./reading-cases.mjs";
+import { commerceCases } from "./commerce-cases.mjs";
+
+// Small, offline reproductions of layouts from the live-site review. Keep
+// controls with real defects alongside the clean cases so silence cannot pass.
+const fixtures = [
+  ...readingCases,
+  ...commerceCases,
+  {
+    name: "independent heading and button styles",
+    html: `<section class="hero"><h2 style="font: bold 48px Arial">Welcome</h2>
+      <button style="background:#123456;color:white">Join</button></section>
+      <section class="products"><h2 style="font: 24px Georgia">Products</h2>
+      <button style="background:#123457;color:white">Buy</button></section>`,
+  },
+  {
+    name: "drift in repeated card headings",
+    html: `<div><article><h2>One</h2></article><article><h2 style="font-size:21px">Two</h2></article></div>`,
+    expected: ["heading-inconsistency"],
+  },
+  {
+    name: "hidden descendants and inactive theme",
+    html: `<style>:root { --color-primary:#315dbb; --color-accent:#990066 }
+      .inactive { --surface-a:#fff; --surface-b:#fafafa; --surface-c:#222 }</style>
+      <div style="opacity:0"><input><p style="color:#eee">Hidden</p></div>
+      <main><p>Visible content</p></main>`,
+  },
+  {
+    name: "monochrome brand with semantic status colors",
+    html: `<style>:root { --primary:#00396b; --accent:#097fe8; --secondary:#005bab;
+      --warning:#f98352; --error:#f00; --success:#0a6 }</style><p>Home</p>`,
+    verify: report => assert.equal(report.analyses.palette.bestStrategy, "monochromatic"),
+  },
+  {
+    name: "overlaid headline layers",
+    html: `<div style="display:grid"><h1 style="grid-area:1/1;color:#005">Build</h1>
+      <h1 style="grid-area:1/1;color:#058">Build</h1></div>`,
+  },
+  {
+    name: "monospace label among navigation links",
+    html: `<nav><a href="/">Build</a> <a href="/">Learn</a> <a href="/">Team</a>
+      <a href="/" style="font-family:monospace">CLI</a></nav>`,
+  },
+  {
+    name: "transparent text fill needs pixel evidence",
+    html: `<div style="background:linear-gradient(black,navy);background-clip:text;
+      -webkit-text-fill-color:transparent;color:white">Gradient headline</div>`,
+    verify: report => assert.deepEqual(report.analyses.unverifiedContrast, ["div"]),
+  },
+  {
+    name: "DOM fallback distinguishes a gradient from a solid background",
+    html: `<p class="image" style="color:white;background:linear-gradient(black,navy)">Title</p>
+      <p class="opaque" style="color:white;background:white">Invisible</p>`,
+    expected: ["low-contrast"],
+    verify(report) {
+      assert.deepEqual(report.analyses.unverifiedContrast, ["p.image"]);
+      assert.equal(report.analyses.contrast[0].selector, "p.opaque");
+    },
+  },
+  {
+    name: "decorative mockups and focusable controls",
+    html: `<div aria-hidden="true">
+      <div><span>Type</span><span>Name</span><span>Details</span><span style="padding-left:16px">Value</span></div>
+      <input tabindex="-1"><input class="reachable"></div>`,
+    expected: ["missing-label"],
+    verify: report => assert.deepEqual(report.analyses.labels.map(entry => entry.selector), ["input.reachable"]),
+  },
+  {
+    name: "stacking parent and click-through decoration",
+    html: `<nav style="position:relative;z-index:500">
+      <button style="position:relative;z-index:1;padding:8px">Menu</button>
+      <div style="position:absolute;inset:0;pointer-events:none;z-index:2"></div></nav>`,
+  },
+  {
+    name: "separated small targets",
+    html: `<style>button { width:20px; height:20px; padding:0 }</style>
+      <div style="display:flex;gap:4px"><button>A</button><button>B</button></div>`,
+  },
+  {
+    name: "single line and centered content",
+    html: `<div style="font:16px/18px Arial;padding:12px">One line</div>
+      <div style="display:flex;align-items:center;background:#eee;height:52px;padding:0 16px">
+      <span>Centered label</span></div>`,
+  },
+  {
+    name: "horizontal code scroller inside overflow wrapper",
+    html: `<div style="overflow-x:hidden"><pre style="overflow:auto;width:80px">const example = 'some code';</pre></div>`,
+  },
+  {
+    name: "independent icon rows with the same class",
+    html: [16, 24].map(size => `<div class="tools">${["Add", "Edit"].map(label =>
+      `<button style="display:inline-flex;align-items:center;padding:8px">
+        <svg width="${size}" height="${size}"><circle cx="8" cy="8" r="6"/></svg>
+        <span>${label}</span></button>`).join("")}</div>`).join(""),
+  },
+  {
+    name: "variable length navigation columns",
+    html: `<footer style="display:flex;gap:40px">
+      <div><a href="/">About</a></div>
+      <div><a href="/">Contact</a><br><a href="/">Team</a></div>
+      <div><a href="/">Design<br>resources</a></div></footer>`,
+  },
+  {
+    name: "chart geometry and serialization",
+    html: `<svg class="chart" width="300" height="180">
+      <rect x="10" width="10" height="20"/><rect x="30" width="10" height="60"/>
+      <rect x="50" width="10" height="100"/></svg>`,
+    verify: report => assert.equal(report.analyses.charts.length, 1),
+  },
+  {
+    name: "masked glyphs either side of the contrast threshold",
+    screenshots: true,
+    html: `<p style="color:#767676">Passing normal text</p>
+      <p class="failing" style="color:#777">Failing normal text</p>
+      <a style="display:inline-block;font:17px Arial;color:white;background:#0071e3;padding:10px 20px">Learn more</a>`,
+    expected: ["low-contrast"],
+    verify(report) {
+      assert.equal(report.contrastCoverage.maskedElements, 3);
+      assert.deepEqual(report.analyses.contrast.map(entry => entry.selector), ["p.failing"]);
+    },
+  },
+];
+
+export async function testCalibration(cdp, sessionId) {
+  await cdp.send("Page.navigate", { url: "about:blank" }, sessionId);
+  const { frameTree } = await cdp.send("Page.getFrameTree", {}, sessionId);
+  for (const { name, html, screenshots = false, expected = [], verify } of fixtures) {
+    await cdp.send("Page.setDocumentContent", {
+      frameId: frameTree.frame.id,
+      html: `<!doctype html><style>body{margin:40px;background:white;color:#111;font:16px/1.5 Arial}</style>${html}`,
+    }, sessionId);
+    await settleDocument(cdp, sessionId, 0);
+    const report = await analyzePage(cdp, sessionId, { screenshots });
+    const problems = report.findings.filter(f => f.severity !== "info");
+    assert.deepEqual(problems.map(f => f.category), expected, `${name}: ${JSON.stringify(problems)}`);
+    verify?.(report);
+    console.log(`PASS ${name}`);
+  }
+}

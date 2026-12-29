@@ -19,6 +19,8 @@
 
   function isVisible(el) {
     if (el.offsetWidth === 0 && el.offsetHeight === 0) return false;
+    // Computed opacity on a child doesn't include an invisible ancestor.
+    if (el.checkVisibility) return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
     const s = getComputedStyle(el);
     if (s.display === "none" || s.visibility === "hidden" || s.opacity === "0") return false;
     return true;
@@ -75,10 +77,24 @@
   }
 
   function hasDirectText(el) {
+    // An iframe's fallback string isn't painted in the embedding document.
+    if (el.localName === "iframe") return false;
     for (const node of el.childNodes) {
       if (node.nodeType === 3 && node.textContent.trim().length > 0) return true;
     }
     return false;
+  }
+
+  function directTextRects(el) {
+    const rects = [];
+    for (const node of el.childNodes) {
+      if (node.nodeType !== Node.TEXT_NODE || !node.textContent.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      rects.push(...Array.from(range.getClientRects()));
+      range.detach();
+    }
+    return rects;
   }
 
   // ─── Color Parsing & WCAG ─────────────────────────────────
@@ -215,7 +231,10 @@
     const layers = [];
     let current = el;
     while (current) {
-      const bg = getComputedStyle(current).backgroundColor;
+      const style = getComputedStyle(current);
+      // An image or gradient paints above this layer's background color.
+      if (style.backgroundImage !== "none") return null;
+      const bg = style.backgroundColor;
       if (bg && !isTransparent(bg)) {
         const parsed = parseColor(bg);
         if (parsed) {
@@ -240,7 +259,11 @@
   }
 
   function getEffectiveTextColor(el, background) {
-    const colorValue = getComputedStyle(el).color;
+    const style = getComputedStyle(el);
+    const colorValue = style.webkitTextFillColor || style.color;
+    // A transparent fill can expose a clipped gradient or hide the text.
+    // Only rendered pixels can establish the contrast in that case.
+    if (isTransparent(colorValue)) return null;
     const color = parseColor(colorValue);
     if (!color) return null;
 
@@ -262,7 +285,8 @@
     const elements = [];
 
     for (const el of all) {
-      if (IGNORED_TAGS.has(el.tagName)) continue;
+      // SVG tag names are case-sensitive. Icons and charts have separate checks.
+      if (el instanceof SVGElement || IGNORED_TAGS.has(el.tagName)) continue;
       if (!isVisible(el)) continue;
 
       const rect = el.getBoundingClientRect();
@@ -367,8 +391,7 @@
   // Classify button sub-type to allow intentional variants
   function classifyButtonVariant(item) {
     const bg = item.styles.backgroundColor;
-    const hasText = hasDirectText(item.el);
-    const isSmall = item.rect.width < 44 && item.rect.height < 44;
+    const hasText = item.el.textContent.trim() || item.el.value;
 
     if (isTransparent(bg) && !hasText) return "icon-button";
     if (isTransparent(bg)) return "ghost-button";
@@ -403,6 +426,54 @@
     return tag;
   }
 
+  // Figures often use adjacent spans for a qualifier, value and caption.
+  // Match corresponding parts across figures instead of comparing their type.
+  function figurePart(el) {
+    return el.localName === "span" && el.parentElement?.localName === "figure" ? el.classList[0] || "" : "";
+  }
+
+  // Lists and tables often omit the outermost gutter. Require an ordered,
+  // non-overlapping run with exactly one flush edge and a uniform inset inside.
+  function isEdgeSpacing(nodes, rects, property, values) {
+    if (nodes.length < 3 || !property.startsWith("padding")) return false;
+    const horizontal = property === "paddingLeft" || property === "paddingRight";
+    if (property !== "paddingTop" && !nodes.every(node => node.matches("li, td, th, nav a, footer a"))) return false;
+    const [start, end] = horizontal ? ["left", "right"] : ["top", "bottom"];
+    const reversed = rects[0][start] > rects.at(-1)[start];
+    if (!rects.every((rect, i) => !i || (reversed
+      ? rect[end] <= rects[i - 1][start]
+      : rect[start] >= rects[i - 1][end]))) return false;
+    const leading = property === "paddingLeft" || property === "paddingTop";
+    const edge = leading !== reversed ? 0 : values.length - 1;
+    return values[edge] === 0 && values.every((value, i) => i === edge || value === values[1]);
+  }
+
+  // Keep the page-wide inventory for consumers. Only assert consistency among
+  // siblings or corresponding children of repeated wrappers (e.g. list links).
+  function stylePeers(items) {
+    const byParent = Map.groupBy(items, item => item.el.parentElement);
+    const wrappers = new Map();
+    const peers = [];
+    for (const [parent, children] of byParent) {
+      if (children.length > 1) {
+        peers.push({ parent, children });
+      } else if (parent.parentElement) {
+        const outer = parent.parentElement;
+        if (!wrappers.has(outer)) wrappers.set(outer, new Map());
+        const groups = wrappers.get(outer);
+        const key = JSON.stringify([parent.localName, parent.classList[0], parent.getAttribute("role")]);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(children[0]);
+      }
+    }
+    for (const [parent, groups] of wrappers) {
+      for (const children of groups.values()) {
+        if (children.length > 1) peers.push({ parent, children });
+      }
+    }
+    return peers;
+  }
+
   function analyzeConsistency(elements) {
     const groups = {};
     for (const item of elements) {
@@ -420,14 +491,14 @@
     }
 
     const report = {};
+    const peers = [];
     const propsToCheck = [
       "color", "backgroundColor", "fontFamily", "fontSize", "fontWeight",
       "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
       "borderRadius", "borderTopWidth", "borderTopColor", "borderTopStyle", "boxShadow",
     ];
 
-    for (const [role, items] of Object.entries(groups)) {
-      if (items.length < 2) continue;
+    function summarize(items) {
       const properties = {};
 
       for (const prop of propsToCheck) {
@@ -457,14 +528,41 @@
       }
 
       const inconsistentCount = Object.values(properties).filter((p) => !p.isConsistent).length;
-      report[role] = {
+      return {
         elementCount: items.length,
         properties,
         inconsistentCount,
         severity: inconsistentCount === 0 ? "ok" : inconsistentCount <= 3 ? "warn" : "error",
       };
     }
-    return report;
+    for (const [role, items] of Object.entries(groups)) {
+      if (items.length < 2) continue;
+      report[role] = summarize(items);
+      // Replaced elements inherit typography even though they render no text.
+      if (report[role].inconsistentCount === 0 || role === "media") continue;
+      const candidates = items.filter(item => !item.el.closest("pre, code"));
+      const byKind = Map.groupBy(candidates, item => {
+        if (role === "input") return item.el.type;
+        if (role === "text") return item.tag + ":" + figurePart(item.el);
+        if (role.endsWith("-link") || role.endsWith("-button")) {
+          return item.el.textContent.trim() || item.el.value ? "label" : "icon";
+        }
+        return role;
+      });
+      for (const kind of byKind.values()) {
+        for (const { parent, children } of stylePeers(kind)) {
+          // A single headline can be painted in stacked layers for a blend effect.
+          if (/^h[1-6]$/.test(children[0].tag) && children.every(item =>
+            item.el.textContent.trim() === children[0].el.textContent.trim() &&
+            Math.abs(item.rect.top - children[0].rect.top) < 2 &&
+            Math.abs(item.rect.left - children[0].rect.left) < 2
+          )) continue;
+          const group = children.length === items.length ? report[role] : summarize(children);
+          if (group.inconsistentCount) peers.push({ role, group, parent, children });
+        }
+      }
+    }
+    return { report, peers };
   }
 
   // ─── Visual Unit Detection (Union-Find) ───────────────────
@@ -753,7 +851,6 @@
 
       if (score >= 3) {
         charts.push({
-          el: svg,
           selector: getSelector(svg),
           rect: roundRect(rect),
           textCount: textEls.length,
@@ -785,6 +882,12 @@
       if (isAncestor(a.el, b.el) || isAncestor(b.el, a.el)) continue;
       const gap = b.rect.top - a.rect.bottom;
       const avgFontSize = (parseFloat(a.styles.fontSize) + parseFloat(b.styles.fontSize)) / 2;
+      // Same-size title/subtitle pairs often form a single multiline heading.
+      // Account for leading as well as margins when measuring breathing room.
+      if (a.styles.fontSize === b.styles.fontSize && a.styles.lineHeight === b.styles.lineHeight &&
+          a.styles.fontWeight === b.styles.fontWeight) continue;
+      const leading = item => Math.max(0, (parseFloat(item.styles.lineHeight) || 0) - parseFloat(item.styles.fontSize));
+      if (gap + (leading(a) + leading(b)) / 2 >= avgFontSize * 0.25) continue;
       if (gap >= 0 && gap < avgFontSize * 0.25 && gap < 4) {
         if (a.tag === "span" || b.tag === "span") continue;
         issues.push({
@@ -799,7 +902,7 @@
 
   // ─── Analysis: WCAG Contrast ──────────────────────────────
 
-  function analyzeContrast(elements) {
+  function analyzeContrast(elements, unverified) {
     const issues = [];
     for (const item of elements) {
       if (!hasDirectText(item.el)) continue;
@@ -810,8 +913,11 @@
       // Skip elements that are effectively invisible (near-zero dimensions)
       if (item.rect.width < 2 || item.rect.height < 2) continue;
       const bg = getEffectiveBackgroundColor(item.el);
-      const fg = getEffectiveTextColor(item.el, bg);
-      if (!fg) continue;
+      const fg = bg && getEffectiveTextColor(item.el, bg);
+      if (!fg) {
+        unverified.push(item.selector);
+        continue;
+      }
       const ratio = contrastRatio(relativeLuminance(fg), relativeLuminance(bg));
       const fontSize = parseFloat(item.styles.fontSize);
       const fontWeight = parseInt(item.styles.fontWeight) || 400;
@@ -831,10 +937,37 @@
     return issues;
   }
 
+  function reportUnverifiedContrast(findings, selectors) {
+    if (!selectors.length) return;
+    findings.push({ severity: "info", category: "contrast-unverified",
+      message: `Contrast needs rendered pixels for ${selectors.length} text elements, including "${selectors[0]}". Scan them in the viewport to check their painted colors.` });
+  }
+
   // ─── Analysis: Tap Targets ────────────────────────────────
 
+  function isPointerTarget(item) {
+    return item.isInteractive && !item.el.matches(":disabled") && !item.el.closest("[inert]") &&
+      getComputedStyle(item.el).pointerEvents !== "none";
+  }
+
   function analyzeTapTargets(elements) {
-    const interactive = elements.filter((item) => item.isInteractive);
+    const interactive = elements.filter(isPointerTarget);
+
+    // WCAG 2.2 SC 2.5.8 spacing exception. The 24px circle around a small
+    // target must clear each neighbor's box and any other small target's circle.
+    function hasEnoughSpace(item) {
+      const x = (item.rect.left + item.rect.right) / 2;
+      const y = (item.rect.top + item.rect.bottom) / 2;
+      return interactive.every((other) => {
+        if (other === item) return true;
+        const r = other.rect;
+        const dx = Math.max(0, r.left - x, x - r.right);
+        const dy = Math.max(0, r.top - y, y - r.bottom);
+        if (Math.hypot(dx, dy) < 12) return false;
+        return Math.min(r.width, r.height) >= 24 ||
+          Math.hypot(x - (r.left + r.right) / 2, y - (r.top + r.bottom) / 2) >= 24;
+      });
+    }
 
     // Only flag truly tiny targets (< 24px) — 44px is a mobile guideline, not a desktop rule.
     // 24-44px is noted as info only if there are many.
@@ -859,6 +992,7 @@
       }
       const minDim = Math.min(item.rect.width, item.rect.height);
       if (minDim < 24) {
+        if (hasEnoughSpace(item)) continue;
         tooSmall.push({
           selector: item.selector, tag: item.tag,
           width: item.rect.width, height: item.rect.height,
@@ -900,7 +1034,8 @@
       const parent = item.el.parentElement;
       if (!parent) continue;
       // Skip SVG internals — parent or child inside an SVG context
-      if (parent.closest("svg")) continue;
+      if (parent.closest("svg, pre, code")) continue;
+      if (["absolute", "fixed"].includes(item.styles.position)) continue;
       if (!byParent.has(parent)) byParent.set(parent, []);
       byParent.get(parent).push(item);
     }
@@ -913,8 +1048,12 @@
       for (let i = 0; i < children.length; i++) {
         for (let j = i + 1; j < children.length; j++) {
           const a = children[i], b = children[j];
+          // A heading and a call to action can have different optical offsets.
+          if (a.tag !== b.tag && !(a.isInteractive && b.isInteractive)) continue;
           const minH = Math.min(a.rect.height, b.rect.height);
           const yOverlap = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+          const xOverlap = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+          if (xOverlap > 0 && yOverlap > 0) continue;
 
           if (yOverlap >= minH * 0.5) {
             const topDiff = Math.abs(a.rect.top - b.rect.top);
@@ -924,7 +1063,8 @@
             // (i.e., one is taller, centered within the other). Same-height elements
             // with matching top+bottom offsets are shifted, not centered.
             const isCentered = heightDiff > 1 && topDiff > 0 && bottomDiff > 0 && Math.abs(topDiff - bottomDiff) <= 1;
-            if (topDiff >= 2 && topDiff <= 3 && !isCentered) {
+            const isBottomAligned = heightDiff > 1 && bottomDiff <= 1;
+            if (topDiff >= 2 && topDiff <= 3 && !isCentered && !isBottomAligned) {
               issues.push({
                 parentSelector: getSelector(parent),
                 childA: a.selector, childB: b.selector,
@@ -934,14 +1074,14 @@
           }
 
           const minW = Math.min(a.rect.width, b.rect.width);
-          const xOverlap = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
           if (xOverlap >= minW * 0.5) {
             const leftDiff = Math.abs(a.rect.left - b.rect.left);
             const rightDiff = Math.abs(a.rect.right - b.rect.right);
             const widthDiff = Math.abs(a.rect.width - b.rect.width);
             // Only treat as "centered" if widths differ (one wider, centered within the other)
             const isCentered = widthDiff > 1 && leftDiff > 0 && rightDiff > 0 && Math.abs(leftDiff - rightDiff) <= 1;
-            if (leftDiff >= 2 && leftDiff <= 3 && !isCentered) {
+            const isRightAligned = widthDiff > 1 && rightDiff <= 1;
+            if (leftDiff >= 2 && leftDiff <= 3 && !isCentered && !isRightAligned) {
               issues.push({
                 parentSelector: getSelector(parent),
                 childA: a.selector, childB: b.selector,
@@ -961,7 +1101,8 @@
     const byParent = new Map();
     for (const item of elements) {
       const parent = item.el.parentElement;
-      if (!parent) continue;
+      if (!parent || parent.closest("svg, pre, code")) continue;
+      if (["absolute", "fixed"].includes(item.styles.position)) continue;
       if (!byParent.has(parent)) byParent.set(parent, []);
       byParent.get(parent).push(item);
     }
@@ -1121,7 +1262,7 @@
     }
 
     const blockedInteractive = [];
-    const interactiveEls = positioned.filter((p) => p.isInteractive);
+    const interactiveEls = positioned.filter(isPointerTarget);
     const nonInteractiveEls = positioned.filter((p) => !p.isInteractive && p.z > 0);
 
     const vw = window.innerWidth;
@@ -1154,6 +1295,9 @@
 
       for (const blocker of nonInteractiveEls) {
         if (blocker.z <= interactive.z) continue;
+        // A stacking context's own z-index cannot block its children.
+        // Clicks on a child of the target also reach the target.
+        if (blocker.el.contains(interactive.el) || interactive.el.contains(blocker.el)) continue;
         // Skip blockers that are off-canvas horizontally
         if (blocker.rect.right < -50 || blocker.rect.left > vw + 50) continue;
         // Skip sticky-positioned blockers — they're meant to cover scrolled content
@@ -1163,6 +1307,13 @@
             blocker.rect.top <= interactive.rect.top &&
             blocker.rect.right >= interactive.rect.right &&
             blocker.rect.bottom >= interactive.rect.bottom) {
+          if (getComputedStyle(blocker.el).pointerEvents === "none") continue;
+          // z-index values from separate stacking contexts aren't comparable.
+          // Where possible, confirm the blocker wins the browser's hit test.
+          const x = (interactive.rect.left + interactive.rect.right) / 2;
+          const y = (interactive.rect.top + interactive.rect.bottom) / 2;
+          if (x >= 0 && x < vw && y >= 0 && y < window.innerHeight &&
+              !blocker.el.contains(document.elementFromPoint(x, y))) continue;
           blockedInteractive.push({
             blockedSelector: interactive.selector,
             blockerSelector: blocker.selector,
@@ -1215,21 +1366,28 @@
       const aIsShell = shellTags.has(a.el.tagName.toLowerCase()) || a.el.getAttribute("role") === "banner" || a.el.getAttribute("role") === "contentinfo" || a.el.getAttribute("role") === "navigation";
       const bIsShell = shellTags.has(b.el.tagName.toLowerCase()) || b.el.getAttribute("role") === "banner" || b.el.getAttribute("role") === "contentinfo" || b.el.getAttribute("role") === "navigation";
       if ((aIsShell || bIsShell) && a.el.parentElement !== b.el.parentElement) continue;
+      if (a.el.nextElementSibling !== b.el || a.tag !== b.tag) continue;
+      if (a.el.classList.length && b.el.classList.length &&
+          ![...a.el.classList].some(name => b.el.classList.contains(name))) continue;
 
       gaps.push({
+        parent: a.el.parentElement,
         sectionA: a.selector,
         sectionB: b.selector,
         gap,
       });
     }
 
-    const gapValues = gaps.map((g) => g.gap);
-    if (gapValues.length < 2) return [];
-    const med = median(gapValues);
-    if (med === 0) return [];
-
-    return gaps.filter((g) => Math.abs(g.gap - med) > med * 0.5)
-      .map((g) => ({ ...g, gap: Math.round(g.gap), medianGap: Math.round(med) }));
+    const issues = [];
+    for (const siblings of Map.groupBy(gaps, g => g.parent).values()) {
+      if (siblings.length < 2) continue;
+      const med = median(siblings.map(g => g.gap));
+      if (!med) continue;
+      for (const { sectionA, sectionB, gap } of siblings) {
+        if (Math.abs(gap - med) > med * 0.5) issues.push({ sectionA, sectionB, gap, medianGap: Math.round(med) });
+      }
+    }
+    return issues;
   }
 
   // ─── Analysis: Icon Consistency ───────────────────────────
@@ -1251,6 +1409,8 @@
       if (el.tagName === "svg" && el.parentElement && el.parentElement.closest("svg")) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1 || rect.width > 32 || rect.height > 32) continue;
+      if (rect.width > 2 * rect.height || rect.height > 2 * rect.width) continue; // Wordmarks and dividers
+      if (!isVisible(el) || ["absolute", "fixed"].includes(getComputedStyle(el).position)) continue;
       // Skip images that look like avatars (circular, square aspect ratio)
       if (el.tagName === "IMG") {
         const cs = getComputedStyle(el);
@@ -1261,34 +1421,44 @@
       // Use the nearest ancestor that actually groups multiple icons. A page-level
       // landmark is too broad: unrelated toolbars and cards may intentionally use
       // different icon sizes.
-      let contextElement = el.parentElement;
-      while (contextElement && contextElement !== document.body) {
-        if (contextElement.querySelectorAll("svg, img").length >= 2) break;
-        contextElement = contextElement.parentElement;
-      }
-      const context = contextElement && contextElement !== document.body
-        ? getSelector(contextElement)
-        : "page";
+      // Compare like slots across sibling controls. A leading symbol and a
+      // trailing chevron inside one control usually have different sizes.
+      const wrapper = el.parentElement;
+      const wrapped = wrapper.childElementCount === 1 && !hasDirectText(wrapper) &&
+        wrapper.parentElement?.matches("button, a, [role=button]");
+      const owner = wrapped ? wrapper.parentElement : wrapper;
+      // Include bare text so "Label <svg>" and "<svg> Label" occupy different slots.
+      const siblings = Array.from(owner.childNodes).filter((node) =>
+        node.nodeType === Node.ELEMENT_NODE || (node.nodeType === Node.TEXT_NODE && node.textContent.trim())
+      );
+      const standalone = siblings.every((node) => node.matches?.("svg, img"));
+      const context = standalone && siblings.length > 1 ? owner : owner.parentElement;
+      const slot = context === owner ? "icons" :
+        [owner.localName, owner.getAttribute("role"), siblings.indexOf(wrapped ? wrapper : el), siblings.length].join(":");
 
       icons.push({
         el, selector: getSelector(el),
         width: Math.round(rect.width), height: Math.round(rect.height),
         centerY: rect.top + rect.height / 2,
-        context,
+        context, slot, owner,
       });
     }
 
     if (icons.length < 2) return { inconsistentWithinContext: [], misaligned: [] };
 
     // Group by context, check consistency within each group
-    const byContext = {};
+    const byContext = new Map();
     for (const icon of icons) {
-      if (!byContext[icon.context]) byContext[icon.context] = [];
-      byContext[icon.context].push(icon);
+      if (!icon.context || icon.context === document.body) continue;
+      // Human-readable selectors are not unique, especially in utility CSS.
+      getSelector(icon.context);
+      const key = getUxlyId(icon.context) + ":" + icon.slot;
+      if (!byContext.has(key)) byContext.set(key, []);
+      byContext.get(key).push(icon);
     }
 
     const inconsistentWithinContext = [];
-    for (const [context, group] of Object.entries(byContext)) {
+    for (const group of byContext.values()) {
       if (group.length < 2) continue;
 
       const sizeCounts = {};
@@ -1306,7 +1476,7 @@
         if (Math.abs(icon.width - domW) > 2 || Math.abs(icon.height - domH) > 2) {
           inconsistentWithinContext.push({
             selector: icon.selector, width: icon.width, height: icon.height,
-            dominantSize: dominant, context,
+            dominantSize: dominant, context: getSelector(icon.context),
           });
         }
       }
@@ -1316,22 +1486,24 @@
     const misaligned = [];
     for (const icon of icons) {
       // Look for the nearest row container — button, link, or flex parent
-      let parent = icon.el.closest("button, a, [role=button]");
-      if (!parent) {
-        // Check if icon is in a flex row with text siblings
-        const directParent = icon.el.parentElement;
-        if (directParent) {
-          const display = getComputedStyle(directParent).display;
-          if (display === "flex" || display === "inline-flex") parent = directParent;
-        }
-      }
-      if (!parent) continue;
-      for (const child of parent.querySelectorAll("span, p, label, div")) {
+      const parent = icon.owner;
+      // Check if icon is in a flex row with text siblings
+      const style = getComputedStyle(parent);
+      const flex = style.display.includes("flex");
+      if (!flex && !parent.matches("button, a, [role=button]")) continue;
+      if (flex && style.flexDirection.startsWith("column")) continue;
+      for (const child of parent.children) {
+        if (!child.matches("span, p, label, div") || !isVisible(child)) continue;
         if (child.textContent.trim() && !child.contains(icon.el) && child !== icon.el) {
           // Only compare if this child is a text element (not another container with icons)
           if (child.querySelector("svg, img")) continue;
           const tRect = child.getBoundingClientRect();
           if (tRect.width < 1 || tRect.height < 1) continue;
+          // A linked card can contain multiple rows, an illustration and badges.
+          const textStyle = getComputedStyle(child);
+          if (["absolute", "fixed"].includes(textStyle.position)) continue;
+          if (tRect.height > 1.5 * (parseFloat(textStyle.lineHeight) || parseFloat(textStyle.fontSize) * 1.2)) continue;
+          if (icon.centerY < tRect.top || icon.centerY > tRect.bottom) continue;
           const textCenterY = tRect.top + tRect.height / 2;
           const offset = Math.abs(icon.centerY - textCenterY);
           if (offset > 2) {
@@ -1356,16 +1528,18 @@
     const seenParents = new Set();
 
     function isSeparator(el) {
+      if (el.matches("span") && !el.children.length && /^[^\p{L}\p{N}]+$/u.test(el.textContent.trim())) return true;
       const rect = el.getBoundingClientRect();
       return !el.textContent.trim() && el.children.length === 0 &&
         (rect.width <= 2 || rect.height <= 2);
     }
 
     function childrenOf(el) {
+      if (el.matches("svg, pre, code")) return [];
       return Array.from(el.children).filter((child) => {
         if (child.matches(".section-label, #uxly-results")) return false;
         const style = getComputedStyle(child);
-        if (style.display === "none" || style.visibility === "hidden") return false;
+        if (!isVisible(child) || ["absolute", "fixed"].includes(style.position)) return false;
         return !isSeparator(child);
       });
     }
@@ -1396,14 +1570,18 @@
       const styles = nodes.map((node) => getComputedStyle(node));
       const rects = nodes.map((node) => node.getBoundingClientRect());
 
-      const heightRange = range(rects.map((rect) => rect.height));
-      if (heightRange > 3) reasons.add(`${pathLabel} heights differ by ${Math.round(heightRange)}px`);
-
-      const shapeLike = nodes.every((node, index) => {
-        const rect = rects[index];
-        return nodeKind(node) === "shape" ||
-          (Math.abs(rect.width - rect.height) <= 2 && Math.max(rect.width, rect.height) <= 160);
-      });
+      const shapeLike = rects.every((rect) =>
+        Math.abs(rect.width - rect.height) <= 2 && Math.max(rect.width, rect.height) <= 160
+      );
+      // Wrapped text, variable list lengths and logo aspect ratios change the
+      // rendered height without changing component styling. Check authored
+      // dimensions before treating a height difference as style drift.
+      if (shapeLike || nodes.every((node) =>
+        !node.matches("svg, img") && node.computedStyleMap?.().get("height")?.unit === "px"
+      )) {
+        const heightRange = range(rects.map((rect) => rect.height));
+        if (heightRange > 3) reasons.add(`${pathLabel} heights differ by ${Math.round(heightRange)}px`);
+      }
       if (shapeLike) {
         const widthRange = range(rects.map((rect) => rect.width));
         if (widthRange > 3) reasons.add(`${pathLabel} widths differ by ${Math.round(widthRange)}px`);
@@ -1411,7 +1589,9 @@
 
       for (const property of ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"]) {
         const values = styles.map((style) => numeric(style, property));
-        if (range(values) > 2) reasons.add(`${pathLabel} ${property} values differ`);
+        if (range(values) > 2 && !isEdgeSpacing(nodes, rects, property, values)) {
+          reasons.add(`${pathLabel} ${property} values differ`);
+        }
       }
 
       const fontSizes = styles.map((style) => numeric(style, "fontSize"));
@@ -1420,11 +1600,13 @@
       const fontWeights = new Set(styles.map((style) => style.fontWeight));
       if (fontWeights.size > 2) reasons.add(`${pathLabel} uses ${fontWeights.size} font weights`);
 
-      const gaps = styles.map((style) => numeric(style, "gap"));
-      if (range(gaps) > 2) reasons.add(`${pathLabel} gaps differ`);
+      if (styles.every((style) => /flex|grid/.test(style.display))) {
+        const gaps = styles.map((style) => numeric(style, "gap"));
+        if (range(gaps) > 2) reasons.add(`${pathLabel} gaps differ`);
 
-      const alignments = new Set(styles.map((style) => style.alignItems));
-      if (alignments.size > 1) reasons.add(`${pathLabel} alignment differs`);
+        const alignments = new Set(styles.map((style) => style.alignItems));
+        if (alignments.size > 1) reasons.add(`${pathLabel} alignment differs`);
+      }
 
       const radii = new Set(styles.map((style) => style.borderRadius));
       if (radii.size > 1) {
@@ -1435,28 +1617,19 @@
       }
     }
 
-    function collectPaths(root, maxDepth = 2) {
-      const paths = new Set([""]);
-      function visit(node, path, depth) {
-        if (depth >= maxDepth) return;
-        childrenOf(node).forEach((child, index) => {
-          const childPath = path ? `${path}.${index}` : String(index);
-          paths.add(childPath);
-          visit(child, childPath, depth + 1);
-        });
-      }
-      visit(root, "", 0);
-      return paths;
-    }
-
-    function nodeAtPath(root, path) {
-      if (!path) return root;
-      let node = root;
-      for (const part of path.split(".")) {
-        node = childrenOf(node)[Number(part)];
-        if (!node) return null;
-      }
-      return node;
+    function comparePeers(nodes, reasons, path = [], maxDepth = 2) {
+      describeDifferences(nodes, path.length ? `child ${path.join(".")}` : "item", reasons);
+      // Cells share layout, but their values can be different kinds of data
+      // (e.g. checks, dashes and quantities). Inspect controls separately.
+      if (path.length >= maxDepth || nodes[0].matches("td, th")) return;
+      const children = nodes.map(childrenOf);
+      if (children.some((row) => row.length !== children[0].length)) return;
+      children[0].forEach((child, index) => {
+        const peers = children.map((row) => row[index]);
+        if (peers.every((peer) => nodeKind(peer) === nodeKind(child))) {
+          comparePeers(peers, reasons, [...path, index], maxDepth);
+        }
+      });
     }
 
     for (const item of elements) {
@@ -1464,36 +1637,23 @@
       if (seenParents.has(parent)) continue;
       seenParents.add(parent);
       if (parent.matches("body, main, .main-content, .page-layout")) continue;
+      if (parent.closest("svg, pre, code")) continue;
 
       const directChildren = childrenOf(parent);
       if (directChildren.length < 3 || directChildren.length > 20) continue;
 
-      const byTag = {};
+      // Shared tag names alone do not make a heading, body and footer peers.
+      const groups = new Map();
       for (const child of directChildren) {
-        (byTag[child.tagName] ||= []).push(child);
+        if (child.matches("svg, img")) continue; // Standalone graphics belong to the icon pass.
+        const key = [nodeKind(child), child.getAttribute("role"), figurePart(child), structure(child)].join(":");
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(child);
       }
-      for (const group of Object.values(byTag)) {
+      for (const group of groups.values()) {
         if (group.length < 3) continue;
         const reasons = new Set();
-
-        const structures = new Set(group.map(structure));
-        if (structures.size > 1) reasons.add("item structure differs");
-
-        const paths = new Set();
-        for (const node of group) {
-          for (const path of collectPaths(node)) paths.add(path);
-        }
-
-        for (const path of paths) {
-          const nodes = group.map((node) => nodeAtPath(node, path)).filter(Boolean);
-          if (nodes.length !== group.length) continue;
-          const kinds = new Set(nodes.map(nodeKind));
-          if (kinds.size > 1) {
-            reasons.add(`${path || "item"} element types differ`);
-            continue;
-          }
-          describeDifferences(nodes, path ? `child ${path}` : "item", reasons);
-        }
+        comparePeers(group, reasons);
 
         if (reasons.size > 0) {
           issues.push({
@@ -1540,24 +1700,24 @@
   // ─── Analysis: Nested Scrolling ───────────────────────────
 
   function analyzeNestedScrolling(elements) {
-    const scrollable = elements.filter((item) => {
-      const s = item.styles;
-      return (s.overflow === "auto" || s.overflow === "scroll" ||
-              s.overflowX === "auto" || s.overflowX === "scroll" ||
-              s.overflowY === "auto" || s.overflowY === "scroll");
-    });
+    // overflow-x:hidden can compute to overflow-y:auto without any scroll range.
+    const scrollable = new Map();
+    const allowsScroll = value => value === "auto" || value === "scroll";
+    for (const item of elements) {
+      const x = allowsScroll(item.styles.overflowX) && item.scrollWidth > item.clientWidth;
+      const y = allowsScroll(item.styles.overflowY) && item.scrollHeight > item.clientHeight;
+      if (x || y) scrollable.set(item.el, { x, y, selector: item.selector });
+    }
 
     const issues = [];
-    for (const item of scrollable) {
-      let ancestor = item.el.parentElement;
+    for (const [el, item] of scrollable) {
+      let ancestor = el.parentElement;
       while (ancestor && ancestor !== document.body && ancestor !== document.documentElement) {
-        const cs = getComputedStyle(ancestor);
-        if (cs.overflow === "auto" || cs.overflow === "scroll" ||
-            cs.overflowX === "auto" || cs.overflowX === "scroll" ||
-            cs.overflowY === "auto" || cs.overflowY === "scroll") {
+        const outer = scrollable.get(ancestor);
+        if (outer && ((item.x && outer.x) || (item.y && outer.y))) {
           issues.push({
             innerSelector: item.selector,
-            outerSelector: getSelector(ancestor),
+            outerSelector: outer.selector,
           });
           break;
         }
@@ -1571,6 +1731,7 @@
 
   function analyzeCrampedPadding(elements) {
     const issues = [];
+    const visible = new Set(elements.map(item => item.el));
     for (const item of elements) {
       // Only check elements with visible boundaries (border or non-transparent bg)
       const s = item.styles;
@@ -1580,13 +1741,16 @@
 
       // Flex banners commonly wrap their text in a span. Treat a direct textual
       // child as content too, while avoiding deep card/layout wrappers.
-      const directTextChild = Array.from(item.el.children).find((child) =>
-        !["BUTTON", "A", "INPUT", "SELECT", "TEXTAREA", "SVG"].includes(child.tagName) &&
+      const textChildren = Array.from(item.el.children).filter((child) =>
+        visible.has(child) && !["BUTTON", "A", "INPUT", "SELECT", "TEXTAREA", "SVG"].includes(child.tagName) &&
         hasDirectText(child)
       );
-      if (!hasDirectText(item.el) && !directTextChild) continue;
+      if (!hasDirectText(item.el) && !textChildren.length) continue;
       // Skip tiny elements, inline tags, and form controls
       if (item.rect.width < 60 || item.rect.height < 20) continue;
+      // Inline snippets and highlighted source lines use the surrounding
+      // line box. Keep checking the padding of the block that contains them.
+      if ((item.tag === "code" && s.display.startsWith("inline")) || item.el.matches("pre code *")) continue;
       if (["span", "a", "button", "input", "select", "textarea", "label", "th", "td", "li", "table", "nav"].includes(item.tag)) continue;
       // Skip flex/grid containers whose children are interactive elements with their own padding (toolbars, nav bars)
       if (s.display === "flex" || s.display === "inline-flex" || s.display === "grid") {
@@ -1607,17 +1771,37 @@
       const pr = parseFloat(s.paddingRight) || 0;
       const pb = parseFloat(s.paddingBottom) || 0;
       const pl = parseFloat(s.paddingLeft) || 0;
-      const fontSize = directTextChild
-        ? parseFloat(getComputedStyle(directTextChild).fontSize) || 14
+      const fontSize = textChildren.length
+        ? parseFloat(getComputedStyle(textChildren[0]).fontSize) || 14
         : parseFloat(s.fontSize) || 14;
 
       // Padding should be at least ~50% of font size on all sides for comfortable reading
       const minPadding = Math.max(6, fontSize * 0.5);
+      if ([pt, pr, pb, pl].filter(p => p < minPadding).length < 2) continue;
+
+      // Alignment, child margins and inner wrappers can leave ample space
+      // even with zero CSS padding. Check the rendered text against each edge.
+      const box = item.el.getBoundingClientRect();
+      const cs = getComputedStyle(item.el);
+      if (!hasBorder && cs.backgroundClip === "text") continue;
+      if (!hasBorder && cs.backgroundImage === "none" && s.boxShadow === "none") {
+        // A solid fill matching its surroundings creates no visible panel edge.
+        const outer = getEffectiveBackgroundColor(item.el.parentElement);
+        const inner = parseColor(s.backgroundColor);
+        if (outer && inner && colorDistance(outer, inner) === 0) continue;
+      }
+      const rects = [item.el, ...textChildren].flatMap(directTextRects);
       const cramped = [];
-      if (pt < minPadding) cramped.push(`top:${Math.round(pt)}px`);
-      if (pr < minPadding) cramped.push(`right:${Math.round(pr)}px`);
-      if (pb < minPadding) cramped.push(`bottom:${Math.round(pb)}px`);
-      if (pl < minPadding) cramped.push(`left:${Math.round(pl)}px`);
+      function checkSide(side, padding, border, distance) {
+        const limit = minPadding + parseFloat(border);
+        if (padding < minPadding && rects.some(r => distance(r) < limit)) {
+          cramped.push(`${side}:${Math.round(padding)}px`);
+        }
+      }
+      checkSide("top", pt, cs.borderTopWidth, r => r.top - box.top);
+      checkSide("right", pr, cs.borderRightWidth, r => box.right - r.right);
+      checkSide("bottom", pb, cs.borderBottomWidth, r => box.bottom - r.bottom);
+      checkSide("left", pl, cs.borderLeftWidth, r => r.left - box.left);
 
       if (cramped.length >= 2) {
         issues.push({
@@ -1637,6 +1821,7 @@
   function analyzeFormLabels(elements) {
     const inputs = elements.filter((item) => {
       if (!["input", "select", "textarea"].includes(item.tag)) return false;
+      if (item.el.closest("[inert]") || (item.el.tabIndex < 0 && item.el.closest('[aria-hidden="true"]'))) return false;
       const type = item.el.type;
       if (type === "hidden" || type === "submit" || type === "button") return false;
       return true;
@@ -1797,6 +1982,10 @@
       for (let i = 0; i < siblings.length - 1; i++) {
         const a = siblings[i], b = siblings[i + 1];
         const gap = b.rect.top - a.rect.bottom;
+        if (Math.min(a.rect.right, b.rect.right) <= Math.max(a.rect.left, b.rect.left)) continue;
+        // A shared divider between flush rows is not a pair of panel borders.
+        if (gap === 0 && !parseFloat(getComputedStyle(a.el).borderBottomWidth) &&
+            a.styles.boxShadow === "none" && b.styles.boxShadow === "none") continue;
         if (gap >= 0 && gap < 4) {
           issues.push({
             selectorA: a.selector, selectorB: b.selector,
@@ -1897,6 +2086,7 @@
       return h;
     };
     switch (strategy) {
+      case "monochromatic": return Array(count).fill(anchor);
       case "complementary": return fromKey(anchor, count, [0, 180]);
       case "split-complementary": return fromKey(anchor, count, [0, 150, 210]);
       case "triadic": return fromKey(anchor, count, [0, 120, 240]);
@@ -1914,7 +2104,7 @@
     }
   }
 
-  const STRATEGY_NAMES = ["evenly-spaced", "analogous", "complementary", "split-complementary", "triadic", "tetradic"];
+  const STRATEGY_NAMES = ["monochromatic", "evenly-spaced", "analogous", "complementary", "split-complementary", "triadic", "tetradic"];
 
   // Shade generation (from palette library — Tailwind-scale using OKLCH)
   const SHADE_LEVELS = [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950];
@@ -1968,46 +2158,18 @@
     return passing[0];
   }
 
-  function analyzePalette() {
+  function analyzePalette(elements) {
     // 1. Collect CSS custom properties that look like color tokens
     const COLOR_VAR_PATTERN = /primary|secondary|accent|tertiary|neutral|brand|surface|background|foreground|muted|destructive|success|warning|info|danger|error|[-_]bg[-_]|[-_]bg$|^--bg[-_]|^--bg$/i;
     const cssVars = {};
 
-    for (const sheet of document.styleSheets) {
-      try {
-        for (const rule of sheet.cssRules || []) {
-          if (rule.style) {
-            for (let i = 0; i < rule.style.length; i++) {
-              const prop = rule.style.getPropertyValue(rule.style[i]);
-              const name = rule.style[i];
-              if (name.startsWith("--") && COLOR_VAR_PATTERN.test(name)) {
-                const val = prop.trim();
-                if (val && !val.startsWith("var(")) cssVars[name] = val;
-              }
-            }
-          }
-        }
-      } catch (_) { /* cross-origin stylesheet */ }
-    }
-
     // Also check :root computed style
-    const rootStyle = getComputedStyle(document.documentElement);
-    const rootProps = [];
-    for (const sheet of document.styleSheets) {
-      try {
-        for (const rule of sheet.cssRules || []) {
-          if (rule.selectorText === ":root" || rule.selectorText === "html") {
-            for (let i = 0; i < rule.style.length; i++) {
-              const name = rule.style[i];
-              if (name.startsWith("--")) rootProps.push(name);
-            }
-          }
-        }
-      } catch (_) {}
-    }
-    for (const name of rootProps) {
-      if (COLOR_VAR_PATTERN.test(name) && !cssVars[name]) {
-        const val = rootStyle.getPropertyValue(name).trim();
+    // The body inherits root tokens and resolves theme overrides and aliases.
+    // Reading every rule mixes inactive themes and component-local variables.
+    const activeStyle = getComputedStyle(document.body);
+    for (const name of activeStyle) {
+      if (name.startsWith("--") && COLOR_VAR_PATTERN.test(name)) {
+        const val = activeStyle.getPropertyValue(name).trim();
         if (val) cssVars[name] = val;
       }
     }
@@ -2073,10 +2235,10 @@
     // that are not from CSS variables
     const hardcodedHues = new Map(); // hue bucket → {rgb, count, oklch}
     const seenColors = new Set();
-    const bodyEls = document.body.querySelectorAll("*");
-    for (const el of bodyEls) {
-      const s = getComputedStyle(el);
+    for (const { el, styles: s } of elements) {
       for (const prop of ["backgroundColor", "color", "borderTopColor"]) {
+        if (prop === "color" && !hasDirectText(el)) continue;
+        if (prop === "borderTopColor" && !parseFloat(s.borderTopWidth)) continue;
         const val = s[prop];
         if (!val || val === "rgba(0, 0, 0, 0)") continue;
         const m = val.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
@@ -2162,10 +2324,18 @@
     }
 
     if (mainHues.length < 2) {
-      return { tokens, roleHues, paletteSource, strategy: null, score: null, suggestions: [], mainColorCount: mainHues.length, shadeScales: {} };
+      return { tokens, roleHues, paletteSource, strategy: null, score: null, suggestions: [], mainColorCount: mainHues.length, shadeScales: {},
+        surfaceLayers: analyzeSurfaceLayers(cssVars, parseColorToRgb) };
     }
 
     // 5. Find the best-matching color wheel strategy
+    // Exclude semantic roles from harmony scoring — their hues are dictated by convention
+    // Semantic roles whose hue is chosen for meaning (red=error, green=success, etc.)
+    // These should not be adjusted to fit a color wheel strategy.
+    const SEMANTIC_HUE_ROLES = new Set(["error", "danger", "destructive", "success", "warning", "info"]);
+    // Skip semantic colors — their hues are chosen for meaning, not aesthetics
+    const harmonyRoles = roleHues.filter(entry => !SEMANTIC_HUE_ROLES.has(entry.role));
+    const harmonyHues = harmonyRoles.map(entry => entry.hue);
     let bestStrategy = null;
     let bestCost = Infinity;
     let bestTemplate = null;
@@ -2173,13 +2343,13 @@
     for (const strat of STRATEGY_NAMES) {
       // Try every possible anchor (1° resolution)
       for (let anchor = 0; anchor < 360; anchor++) {
-        const template = strategyHues(anchor, mainHues.length, strat);
+        const template = strategyHues(anchor, harmonyHues.length, strat);
         // Hungarian-style greedy matching: assign each input hue to nearest template slot
         const used = new Set();
         let cost = 0;
         const assignments = [];
 
-        for (const inputH of mainHues) {
+        for (const inputH of harmonyHues) {
           let bestSlot = -1, bestDist = Infinity;
           for (let j = 0; j < template.length; j++) {
             if (used.has(j)) continue;
@@ -2200,33 +2370,16 @@
     }
 
     // 6. Compute alignment score and suggestions
-    // Exclude semantic roles from harmony scoring — their hues are dictated by convention
-    const SEMANTIC_SCORE_ROLES = new Set(["error", "danger", "destructive", "success", "warning", "info"]);
-    let nonSemanticCost = 0, nonSemanticCount = 0;
-    if (bestTemplate) {
-      for (let i = 0; i < bestTemplate.length; i++) {
-        if (!SEMANTIC_SCORE_ROLES.has(roleHues[i]?.role)) {
-          nonSemanticCost += bestTemplate[i].offset;
-          nonSemanticCount++;
-        }
-      }
-    }
-    const avgOffset = nonSemanticCount > 0 ? nonSemanticCost / nonSemanticCount : bestCost / mainHues.length;
+    const avgOffset = harmonyHues.length ? bestCost / harmonyHues.length : 0;
     // Score: 100 = perfect alignment, 0 = 45°+ average offset
     const alignmentScore = Math.max(0, Math.round(100 - (avgOffset / 45) * 100));
-
-    // Semantic roles whose hue is chosen for meaning (red=error, green=success, etc.)
-    // These should not be adjusted to fit a color wheel strategy.
-    const SEMANTIC_HUE_ROLES = new Set(["error", "danger", "destructive", "success", "warning", "info"]);
 
     const suggestions = [];
     if (bestTemplate) {
       for (let i = 0; i < bestTemplate.length; i++) {
         const a = bestTemplate[i];
         if (a.offset > 8) {
-          const role = roleHues[i];
-          // Skip semantic colors — their hues are chosen for meaning, not aesthetics
-          if (SEMANTIC_HUE_ROLES.has(role.role)) continue;
+          const role = harmonyRoles[i];
           // Compute the suggested color at the target hue
           const suggestedRgb = oklchToRgb(role.L, role.C, a.target);
           const suggestedHex = rgbToHex(...suggestedRgb);
@@ -2315,6 +2468,8 @@
       if (!rgb) continue;
       const [L, C, H] = rgbToOklch(...rgb);
 
+      // Aliases for the same surface are one elevation, not a zero-size step.
+      if (allLayers.some(layer => layer.hex === rgbToHex(...rgb))) continue;
       allLayers.push({
         name, rgb, oklch: { L, C, H },
         hex: rgbToHex(...rgb),
@@ -2326,6 +2481,7 @@
       const bgElements = document.querySelectorAll("[class*='bg-'], [class*='surface'], [class*='background']");
       const bgColors = new Map();
       for (const el of bgElements) {
+        if (!isVisible(el)) continue;
         const s = getComputedStyle(el);
         const bg = s.backgroundColor;
         if (!bg || bg === "rgba(0, 0, 0, 0)") continue;
@@ -2414,7 +2570,7 @@
 
   // ─── Findings Engine ──────────────────────────────────────
 
-  function generateFindings(consistency, elements, analyses, elementToComponent) {
+  function generateFindings(peers, elements, analyses, elementToComponent) {
     const findings = [];
     // Map selector labels to uxlyIds for post-processing
     const selectorToUxlyId = {};
@@ -2452,9 +2608,19 @@
     }
 
     // ── Existing consistency findings ──
-    for (const [role, group] of Object.entries(consistency)) {
-      const label = getRoleLabel(role);
+    for (const { role, group, parent, children } of peers) {
+      const label = `${getRoleLabel(role)} in "${getSelector(parent)}"`;
       const expected = EXPECTED_VARIANTS[role] || {};
+      if (/(?:^|-)h[1-6]$/.test(role)) {
+        const differences = ["fontSize", "fontWeight", "color"]
+          .filter(prop => !group.properties[prop].isConsistent)
+          .map(prop => `${prop} (${group.properties[prop].variants.map(v => v.value).join(", ")})`);
+        if (differences.length) {
+          findings.push({ severity: "error", category: "heading-inconsistency",
+            message: `${label} differ in ${differences.join(", ")}. Check the styles of these peer headings.` });
+        }
+        continue;
+      }
 
       for (const [prop, data] of Object.entries(group.properties)) {
         if (data.isConsistent) continue;
@@ -2519,24 +2685,22 @@
         }
 
         // Outlier detection is done after the property loop (see below)
-
-        if (/(?:^|-)h[1-6]$/.test(role) && group.elementCount >= 2) {
-          if ((prop === "fontSize" || prop === "color" || prop === "fontWeight") && variants.length > 1) {
-            findings.push({ severity: "error", category: "heading-inconsistency",
-              message: `${label}: Same heading level but different ${prop} (${variants.map((v) => `${v.value} x${v.count}`).join(", ")}). All ${role.toUpperCase()} should look identical.` });
-          }
-        }
       }
 
       // ── Outlier detection: find single-element outliers, but skip active/selected states ──
       // First, identify which elements are outliers on which properties
       const outlierProps = []; // { prop, dominant, outlierValue }
       for (const [prop, data] of Object.entries(group.properties)) {
-        if (data.isConsistent) continue;
+        // mixed-fonts already checks the primary family and excludes icon and mono fonts.
+        if (data.isConsistent || prop === "fontFamily") continue;
         const variants = data.variants;
         if (variants.length < 2 || variants[0].count < 3) continue;
         const outlierTotal = variants.slice(1).reduce((sum, v) => sum + v.count, 0);
         if (outlierTotal !== 1 || group.elementCount < 4) continue;
+        if (prop.startsWith("padding") && isEdgeSpacing(
+          children.map(item => item.el), children.map(item => item.rect), prop,
+          children.map(item => parseFloat(item.styles[prop]))
+        )) continue;
         const isColorProp = prop.toLowerCase().includes("color") || prop === "backgroundColor";
         if (isColorProp && isTransparent(variants[1].value)) continue;
         outlierProps.push({ prop, dominant: variants[0].value, outlierValue: variants[1].value });
@@ -2622,6 +2786,7 @@
     }
 
     // ── WCAG Contrast ──
+    reportUnverifiedContrast(findings, analyses.unverifiedContrast);
     const contrast = analyses.contrast;
     const palette = analyses.palette;
     if (contrast.length > 0) {
@@ -2706,11 +2871,11 @@
       const shown = taps.tooSmall.slice(0, 3);
       for (const t of shown) {
         findings.push({ severity: "warn", category: "tiny-tap-target",
-          message: `"${t.selector}" is ${t.width}x${t.height}px. Interactive elements smaller than 24x24px are very difficult to click/tap.` });
+          message: `"${t.selector}" is ${t.width}x${t.height}px and too close to another target. Increase its size to 24x24px or add space around it.` });
       }
       if (taps.tooSmall.length > 3) {
         findings.push({ severity: "warn", category: "tiny-tap-target",
-          message: `${taps.tooSmall.length - 3} more interactive elements are smaller than 24x24px.` });
+          message: `${taps.tooSmall.length - 3} more interactive elements are smaller than 24x24px with insufficient spacing.` });
       }
     }
     if (taps.tooCrowded.length > 0) {
@@ -2776,19 +2941,22 @@
       if (!blockTags.has(item.tag)) continue;
       if (!hasDirectText(item.el)) continue;
       const fontSize = parseFloat(item.styles.fontSize);
-      let lineHeight = parseFloat(item.styles.lineHeight);
-      if (item.styles.lineHeight === "normal") lineHeight = fontSize * 1.2;
-      if (isNaN(lineHeight) || lineHeight === 0) continue;
-      const ratio = lineHeight / fontSize;
-      // Only flag multi-line elements
-      if (item.rect.height > lineHeight * 1.5 && ratio < 1.2) {
+      const lineHeight = parseFloat(item.styles.lineHeight);
+      if (!Number.isFinite(lineHeight) || lineHeight === 0) continue;
+      // Large display type often uses tighter leading. Allow rounding to a whole pixel.
+      const minimum = fontSize * (fontSize >= 24 ? 1.1 : 1.2);
+      if (lineHeight + 0.5 >= minimum) continue;
+      // Only flag multi-line elements. Padding and fixed height can make one
+      // line of text look like several lines when measured by the outer box.
+      const rects = directTextRects(item.el);
+      if (rects.some(r => Math.abs(r.top - rects[0].top) > lineHeight / 2)) {
         tightLineHeightFound.push(item);
       }
     }
     for (const item of tightLineHeightFound.slice(0, 5)) {
       const ratio = (parseFloat(item.styles.lineHeight) / parseFloat(item.styles.fontSize)).toFixed(2);
       findings.push({ severity: "warn", category: "tight-line-height",
-        message: `"${item.selector}" has line-height ratio of ${ratio} (${item.styles.lineHeight} / ${item.styles.fontSize}). Multi-line text should have at least 1.2x line-height for readability. WCAG recommends 1.5x for body text.` });
+        message: `"${item.selector}" has line-height ratio of ${ratio} (${item.styles.lineHeight} / ${item.styles.fontSize}). Consider increasing line-height for multi-line text.` });
     }
     if (tightLineHeightFound.length > 5) {
       findings.push({ severity: "warn", category: "tight-line-height",
@@ -2967,13 +3135,13 @@
           message: `Generated shade scales (50→500→900): ${scaleSnippets.join(" | ")}. Use lighter shades (50-200) for backgrounds and darker shades (700-900) for text to maintain palette cohesion and WCAG contrast.` });
       }
 
-      if (palette.alignmentScore !== null && palette.alignmentScore < 60) {
+      if (palette.paletteSource === "css-variables" && palette.alignmentScore !== null && palette.alignmentScore < 60) {
         findings.push({ severity: "warn", category: "palette-harmony",
           message: `Palette colors are poorly aligned on the color wheel (${palette.alignmentScore}% alignment to "${palette.bestStrategy}" strategy, avg offset: ${palette.avgOffset}°). Colors may look arbitrary rather than intentional.` });
       }
 
       for (const s of palette.suggestions) {
-        const severity = s.offset > 25 ? "warn" : "info";
+        const severity = palette.paletteSource === "css-variables" && s.offset > 25 ? "warn" : "info";
         // Include the full shade scale for the suggested color
         const suggestedOklch = rgbToOklch(...oklchToRgb(s.currentHue ? palette.roleHues.find(r => r.role === s.role)?.L || 0.5 : 0.5, palette.roleHues.find(r => r.role === s.role)?.C || 0.15, s.targetHue));
         const suggestedShades = generateShades(suggestedOklch[0], suggestedOklch[1], s.targetHue);
@@ -2994,6 +3162,9 @@
         findings.push({ severity: "info", category: "surface-layers",
           message: `Detected ${group.layers.length} surface/background layers (sorted by lightness): ${layerList}. Lightness steps: ${group.lightnessSteps.map(s => (s * 100).toFixed(1) + "%").join(", ")}.` });
 
+        // Utility class backgrounds may represent unrelated brand and content
+        // colors. Only named design tokens provide evidence of an elevation scale.
+        if (!group.layers.some(layer => layer.name.startsWith("--"))) continue;
         if (group.stepConsistency < 50 && group.lightnessSteps.length >= 2) {
           const steps = group.lightnessSteps.map(s => (s * 100).toFixed(1) + "%").join(", ");
           findings.push({ severity: "warn", category: "surface-step-consistency",
@@ -3065,7 +3236,10 @@
   // ─── Run ──────────────────────────────────────────────────
 
   const elements = collectElements();
-  const consistency = analyzeConsistency(elements);
+  // Decorative mockups need no internal style review. Keep the full set for
+  // hit testing and accessibility, including focusable controls and overlays.
+  const contentElements = elements.filter(item => !item.el.closest('[inert], [aria-hidden="true"]'));
+  const { report: consistency, peers } = analyzeConsistency(contentElements);
   const visualUnits = detectVisualUnits(elements);
   const detectedCharts = detectCharts();
 
@@ -3080,9 +3254,11 @@
     });
   }
 
+  const unverifiedContrast = [];
   const analyses = {
     spacing: analyzeSpacing(elements),
-    contrast: analyzeContrast(elements),
+    contrast: analyzeContrast(elements, unverifiedContrast),
+    unverifiedContrast,
     tapTargets: analyzeTapTargets(elements),
     alignment: analyzeSiblingAlignment(elements),
     gaps: analyzeRepeatedItemGaps(elements),
@@ -3090,15 +3266,15 @@
     zIndex: analyzeZIndex(elements),
     sectionSpacing: analyzeSectionSpacing(elements),
     icons: analyzeIconConsistency(),
-    repeatedComponents: analyzeRepeatedComponents(elements),
+    repeatedComponents: analyzeRepeatedComponents(contentElements),
     breadcrumbs: analyzeBreadcrumbConsistency(),
     nestedScroll: analyzeNestedScrolling(elements),
     labels: analyzeFormLabels(elements),
-    crampedPadding: analyzeCrampedPadding(elements),
+    crampedPadding: analyzeCrampedPadding(contentElements),
     nestedPanels: analyzeNestedPanels(elements),
     adjacentPanels: analyzeAdjacentPanels(elements),
     roundedBorderSprawl: analyzeRoundedBorderSprawl(elements),
-    palette: analyzePalette(),
+    palette: analyzePalette(elements),
     charts: detectedCharts,
   };
 
@@ -3126,7 +3302,7 @@
     }
   }
 
-  const findings = generateFindings(consistency, elements, analyses, elementToComponent);
+  const findings = generateFindings(peers, elements, analyses, elementToComponent);
   const score = computeScore(findings);
 
   const result = {
@@ -3298,18 +3474,6 @@
         return bgPixels[Math.floor(bgPixels.length / 2)];
       }
 
-      function directTextRects(el) {
-        const rects = [];
-        for (const node of el.childNodes) {
-          if (node.nodeType !== Node.TEXT_NODE || !node.textContent.trim()) continue;
-          const range = document.createRange();
-          range.selectNodeContents(node);
-          rects.push(...Array.from(range.getClientRects()));
-          range.detach();
-        }
-        return rects;
-      }
-
       function sampleRenderedPair(el) {
         if (!normal) return null;
         const candidates = [];
@@ -3332,23 +3496,29 @@
                 glyphSignal = Math.hypot(white.r - black.r, white.g - black.g, white.b - black.b);
               }
               if (glyphSignal < 8) continue;
-              candidates.push({
-                fg, bg, difference, glyphSignal,
-                ratio: contrastRatio(relativeLuminance(fg), relativeLuminance(bg)),
-              });
+              candidates.push({ fg, bg, glyphSignal });
             }
           }
         }
         if (candidates.length === 0) return null;
-        const maxSignal = Math.max(...candidates.map((candidate) => candidate.glyphSignal));
+        const maxSignal = candidates.reduce((max, candidate) => Math.max(max, candidate.glyphSignal), 0);
         // Measure solid glyph interiors, not anti-aliased edge pixels. With the
         // black/white mask this threshold is independent of foreground contrast.
-        const interiorThreshold = 0.9;
-        const interior = candidates.filter((candidate) => candidate.glyphSignal >= maxSignal * interiorThreshold);
-        return interior.reduce((worst, candidate) => candidate.ratio < worst.ratio ? candidate : worst);
+        // Even 90% coverage can turn a passing color into an apparent failure.
+        // With a mask, compare all peak-coverage pixels, including those where
+        // foreground and background match. Without one, keep the wider sample.
+        const interiorThreshold = hasGlyphMask ? 1 : 0.9;
+        let worst = null;
+        for (const { fg, bg, glyphSignal } of candidates) {
+          if (glyphSignal < maxSignal * interiorThreshold) continue;
+          const ratio = contrastRatio(relativeLuminance(fg), relativeLuminance(bg));
+          if (!worst || ratio < worst.ratio) worst = { fg, bg, ratio };
+        }
+        return worst;
       }
 
       const newContrast = [];
+      const unverifiedContrast = [];
       let pairedElements = 0;
       let maskedElements = 0;
       let fallbackElements = 0;
@@ -3370,9 +3540,11 @@
           if (hasGlyphMask) maskedElements++;
         } else {
           bg = inViewport ? sampleBackground(item.rect) : getEffectiveBackgroundColor(item.el);
-          if (!bg) continue;
-          fg = getEffectiveTextColor(item.el, bg);
-          if (!fg) continue;
+          fg = bg && getEffectiveTextColor(item.el, bg);
+          if (!fg) {
+            unverifiedContrast.push(item.selector);
+            continue;
+          }
           source = inViewport ? "background-pixel-css-foreground" : "dom-composited-offscreen";
           fallbackElements++;
         }
@@ -3396,7 +3568,8 @@
         }
       }
 
-      const refinedFindings = result.findings.filter(f => f.category !== "low-contrast");
+      const refinedFindings = result.findings.filter(f => f.category !== "low-contrast" && f.category !== "contrast-unverified");
+      reportUnverifiedContrast(refinedFindings, unverifiedContrast);
       const palette = result.analyses.palette;
 
       for (const c of newContrast.slice(0, 5)) {
@@ -3447,7 +3620,7 @@
         ...result,
         findings: refinedFindings,
         summary: { ...result.summary, findingCounts },
-        analyses: { ...result.analyses, contrast: newContrast },
+        analyses: { ...result.analyses, contrast: newContrast, unverifiedContrast },
         contrastMethod: normal ?
           (hasGlyphMask ? "masked-pixel-visible-viewport" : "paired-pixel-visible-viewport") :
           "background-pixel-visible-viewport",

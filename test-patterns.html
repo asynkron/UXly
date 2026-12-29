@@ -366,7 +366,8 @@
 
     /* BAD 7: nested scroll containers */
     .bad-scroll-outer {
-      height: 180px;
+      /* Both boxes must overflow even when the introduction fits on one line. */
+      height: 150px;
       overflow: auto;
       background: #fff;
       border: 1px solid #e2e8f0;
