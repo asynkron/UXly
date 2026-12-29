@@ -2,13 +2,13 @@
 
 # UXly — UI Consistency Inspector
 
-A command-line UI consistency analyzer for humans, agents, and CI. UXly renders pages in Chromium and scans live DOM elements, computed styles, CSS variables, layout geometry, and captured pixels to surface visual defects that are hard to catch by eye.
+UXly renders pages in Chromium and checks readability, visual hierarchy, interaction cues, layout and consistency. It uses live DOM elements, computed styles, layout geometry and captured pixels.
 
 ## Agent and CLI usage
 
 UXly requires Node.js 22 or newer and a Chromium-family browser. It automatically
-finds Playwright-installed Chromium builds and common Chrome/Chromium locations;
-set `CHROME_PATH` or pass `--chrome` when the executable lives elsewhere.
+finds Playwright-installed Chromium builds and common Chrome/Chromium locations.
+Set `CHROME_PATH` or pass `--chrome` when the executable lives elsewhere.
 
 ```bash
 ./bin/uxly.mjs --help
@@ -16,25 +16,70 @@ set `CHROME_PATH` or pass `--chrome` when the executable lives elsewhere.
 ./bin/uxly.mjs analyze http://localhost:5173 --output .uxly/report.json --fail-on error
 ```
 
-The package also exposes an `uxly` binary, so a local global installation is
-optional:
+Installing globally also makes the `uxly` binary available outside this directory.
 
 ```bash
 npm install -g .
 uxly analyze https://example.com --json
 ```
 
-To inspect a tab in an existing Chromium instance with remote debugging enabled:
+Use `--cdp` to inspect a tab in a Chromium instance with remote debugging enabled.
 
 ```bash
 uxly analyze --cdp http://localhost:9222 --target localhost --json
 ```
 
 Use `uxly analyze --help` for the complete, agent-readable contract. JSON is
-written only to stdout; operational errors go to stderr. The result includes
+written only to stdout. Operational errors go to stderr. The result includes
 `schemaVersion`, `uxlyVersion`, the normal UXly analysis, capture method and
 coverage, viewport, and elapsed time. Exit code `1` means a requested `--fail-on`
-threshold was reached; operational and usage failures return `2`.
+threshold was reached. Operational and usage failures return `2`.
+
+### Compare viewport sizes
+
+```bash
+uxly analyze https://example.com --responsive --json --fail-on warn
+```
+
+`--responsive` checks 1440 × 900, 768 × 1024 and 390 × 844, with mobile
+emulation at the narrowest size. Use `--viewport` separately for a single
+custom size. The lowest-scoring viewport appears at the top level of the
+report. Inspect `viewportReports` for results at each size. A finding at any
+size can trigger `--fail-on`.
+
+The comparison checks whether a matching form loses its submit control and
+whether top navigation occupies at least half the viewport. A missing heading
+or menu prompts review. A mobile layout may offer a different way to reach
+the same content.
+
+### Optional review command
+
+```bash
+uxly analyze https://example.com --review-command ./my-reviewer --json
+```
+
+Use a trusted executable to review each viewport with a model of your choice.
+The command runs directly, without shell arguments. It requires screenshots
+and works with `--responsive`. UXly runs no reviewer by default.
+
+**Privacy** — The executable receives the visible page as a PNG, which can
+include private text and filled fields. It may send this information to a
+service. Check what it does before scanning a signed-in page. UXly excludes
+form values from the structured element list.
+
+The command reads one JSON object from standard input with `instruction`,
+`viewport`, `screenshotBase64`, up to 120 visible controls and headings in
+`elements`, and the first 40 `findings`. Write only JSON to standard output.
+Each observation must cite at least one supplied element ID for this capture.
+
+```json
+{"observations":[{"message":"The cancel action dominates the checkout button.","evidence":["e1","e2"]}]}
+```
+
+Return `{"observations":[]}` when there is nothing to report. Limits are
+90 seconds, 64 KiB of output, 20 observations and 1,000 characters per
+message. Unknown IDs and invalid output fail the review. Observations are
+advisory and have no effect on the score or finding thresholds.
 
 ## Feature Groups
 
@@ -43,6 +88,24 @@ siblings and corresponding elements in repeated wrappers. A hero, pricing
 card and footer can each have their own typography. Decorative mockups marked
 `aria-hidden` or `inert` are excluded from style comparisons. The scanner still
 checks overlays and focusable controls.
+
+### Visual hierarchy and interaction
+
+| Check | Severity | Description |
+|---|---|---|
+| `visual-clutter` | warn | Many competing images and text blocks occupy the viewport with little whitespace or column alignment |
+| `weak-heading-hierarchy` | warn | At least three headings closely match the paragraphs beneath them in typography, alignment and spacing |
+| `unnamed-image-control` | error | An image-only link or button lacks a detectable name |
+| `button-without-semantics` | warn | Button-like text with a pointer cursor lacks keyboard focus and a control role |
+| `conflicting-disabled-state` | warn | A dimmed, enabled action displays a not-allowed cursor |
+| `misleading-link-cue` | warn | An underline appears on adjacent text while the actual link blends into the sentence |
+| `indistinct-inline-link` | warn/info | A prose link relies on color alone. Contrast below 3∶1 against surrounding text triggers a warning |
+| `inverted-action-hierarchy` | warn | A faint Next or Continue action appears beside a larger filled Cancel action |
+
+These are visual heuristics. The action comparison recognizes English labels.
+The clutter check estimates occupied space from text and image rectangles.
+Inspect `analyses.visualHierarchy.metrics` and `analyses.interactionClarity.issues`
+for the measurements and individual examples.
 
 ### Color & Palette
 
@@ -72,7 +135,9 @@ Analyzes CSS custom properties for background/surface tokens (`--bg-*`, `--surfa
 
 ### Contrast & Accessibility
 
-WCAG 2.1 AA compliance checks with palette-aware fix suggestions. The CLI
+UXly checks text contrast against WCAG AA thresholds and suggests palette
+changes. Large text starts at 24 CSS pixels for regular type and about
+18.67 CSS pixels for bold type (weight 700 or higher). The CLI
 captures the visible viewport normally, without text, with black text,
 and with white text. Normal/clean pixels provide the rendered foreground and
 fully composited background. Black/white pixels provide a background-independent
@@ -82,8 +147,8 @@ are measured. This also covers opacity, images, filters, and stacked layers.
 | Check | Severity | Description |
 |---|---|---|
 | `low-contrast` | error | Text fails WCAG AA contrast ratio (4.5:1 for normal text, 3:1 for large text). Suggests specific palette shades that pass |
-| `missing-label` | error | Form input (`<input>`, `<select>`, `<textarea>`) has no accessible label (no `<label>`, `aria-label`, `aria-labelledby`, or `title`) |
-| `contrast-unverified` | info | Text needs rendered pixels to assess a background image, gradient or unknown fill. Selectors are in `analyses.unverifiedContrast` |
+| `missing-label` | error | A form field lacks a detectable name from a label, ARIA text or reference, title, or image submit alternative |
+| `contrast-unverified` | info | Text changed between captures or its colors could not be established. Selectors are in `analyses.unverifiedContrast` |
 | `tiny-tap-target` | warn | An interactive target is under 24px in either dimension and lacks surrounding space |
 | `crowded-tap-targets` | info | Adjacent interactive elements are less than 8px apart |
 
@@ -110,6 +175,10 @@ Checks spatial relationships between sibling elements, sections, and panels.
 | `inconsistent-section-spacing` | warn | Vertical gaps between adjacent sibling sections deviate > 50% from the local median |
 | `inconsistent-padding` | warn | A component type has too many distinct padding values |
 | `cramped-padding` | warn | Container elements with very tight padding (< 6px) around non-interactive content |
+| `horizontal-overflow` | warn | Page content or controls extend beyond the available width |
+| `mobile-scale` | warn | A narrow browser has shrunk the page below 80% scale |
+| `tiny-ui-text` | warn | Visible control or label text is smaller than 11 CSS pixels |
+| `overlapping-controls` | error | A sibling control covers most of another control and intercepts its center hit test |
 
 ### Component Consistency
 
@@ -165,16 +234,27 @@ Checks structural container relationships.
 
 ## Output
 
-UXly produces a JSON result with:
+The JSON result includes these fields.
 
-- **`score`** — 0–100 overall UI consistency score
+- **`score`** — overall score from 0 to 100
+- **`scoring`** — dimension scores, weights, deductions, weighted total and any score cap
+- **`contrastCoverage`** — counts of pixel pairs, fallback estimates and unverified elements. Masked elements are a subset of pixel pairs.
 - **`findings`** — array of `{ severity, category, message }` objects
 - **`analyses`** — raw data from each analysis pass (consistency, contrast, palette, tap targets, etc.)
 
 Use `--json` for the report on stdout or `--output <path>` to save it to a file.
 
+Scoring version 2 weights readability at 25%, hierarchy, interaction and
+layout at 20% each, and consistency at 15%. Each dimension starts at 100.
+Deductions increase logarithmically with the number of affected elements,
+even when the report groups repeated examples. Informational findings carry
+no penalty. Check `scoring.dimensions` for the count and points for each
+category. If hit tests confirm that an overlay blocks a form’s only visible
+submit control, the overall score is capped at 59. The score is a heuristic.
+Review the evidence and coverage before relying on it.
+
 `contrastMethod` reports how contrast was evaluated. The CLI normally
-returns `masked-pixel-visible-viewport`; text outside the captured viewport uses
+returns `masked-pixel-visible-viewport`. Text outside the captured viewport uses
 the DOM-composited fallback. Exact full-page pixel coverage would require tiled,
 scrolling captures and special handling for fixed/sticky content.
 Animated images, video, canvas, or other content that changes between captures
@@ -234,6 +314,62 @@ pages. Localized titles may need review. Inspect captures for consent dialogs,
 experiments or loading states before interpreting a change. Counts can vary,
 and even well-designed pages can contain real issues. Use the offline cases
 to verify a proposed rule change.
+
+### Challenge pages
+
+The separate challenge suite includes the [W3C Before and After Demonstration](https://www.w3.org/WAI/demos/bad/),
+[User Inyerface](https://userinyerface.com/), Arngren, Yale School of Art and
+Berkshire Hathaway. It visits public pages without submitting forms. Use the
+last two sites to check whether distinctive or sparse designs trigger noise.
+
+```bash
+npm run test:sites -- --challenge --list
+npm run test:sites -- --challenge survey-before survey-after
+npm run test:sites -- --challenge
+```
+
+After a complete desktop challenge run, pass its output directory to
+`node scripts/benchmark.mjs <directory>`. The comparison checks 14 known
+signals and 12 controls. It reports unresolved contrast separately.
+These observations apply only to the selected patterns and page versions.
+
+Compare specific findings across the W3C pairs. Look for unlabeled radio
+buttons and a city selector on Survey, low-contrast cells on Tickets, and
+tight line spacing on News. The W3C navigation above the examples can trigger
+warnings on both versions. The runner prints element counts for labels and
+contrast because the findings list groups repeated issues. Check the captured
+image before treating a warning as a confirmed defect, especially around
+moving text. A visual scan cannot establish whether a workflow is misleading.
+
+### Comparing element frequencies
+
+Run the reference and challenge suites at their default desktop size.
+The optional follow-up suite contains six more pages, including GitHub
+sign-in and the Wikipedia portal. Keep it separate when exploring a pattern.
+
+```bash
+npm run test:sites
+npm run test:sites -- --challenge
+npm run test:sites -- --followup
+node scripts/patterns.mjs <reference-dir> <challenge-dir> [followup-dir] > .uxly/patterns.json
+```
+
+Use the directories printed by the three runs. The comparison gives each
+page equal weight. For every HTML tag it reports how many pages contain it
+and the median count per 100 content elements, including zeros. It also
+compares the four W3C pairs and recalculates challenge medians without
+Arngren so one extreme layout is easy to spot.
+
+Each scan stores `analyses.frequencies.page` and `.viewport`. They count
+rendered HTML boxes, including singleton roles, and skip hidden, inert and
+ARIA-hidden content. The viewport includes intersecting boxes even if another
+element covers them. Text blocks and large images per megapixel use the
+visual hierarchy measurements. Repeated headings share a level and context
+such as navigation or main content.
+
+These counts do not affect scoring. Compare similar tasks at the same
+viewport. A sign-in page might only need one heading. Four pages from a
+single template give less independent evidence than four unrelated sites.
 
 ## License
 

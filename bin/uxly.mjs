@@ -6,6 +6,8 @@ import { dirname, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { analyzePage, settleDocument, waitForDocument } from "../lib/analyze-page.mjs";
+import { captureLayout, compareLayouts } from "../lib/responsive.mjs";
+import { reviewPage } from "../lib/review.mjs";
 import {
   CdpClient,
   evaluate,
@@ -43,6 +45,7 @@ Input:
 
 Browser:
   --viewport <width>x<height>  Viewport used for analysis (default: 1440x900)
+  --responsive                 Compare desktop, tablet and mobile layouts
   --timeout <ms>               Navigation timeout (default: 30000)
   --settle <ms>                Extra wait after load and fonts (default: 250)
   --chrome <path>              Chromium/Chrome executable
@@ -52,6 +55,7 @@ Browser:
 Output:
   --json                    Write compact, machine-readable JSON to stdout
   --output <path>           Also save a pretty-printed JSON report
+  --review-command <path>   Send a viewport PNG and evidence to a trusted reviewer
   --fail-on <level>         none, warn, or error (default: none)
   -h, --help                Show this help
 
@@ -95,7 +99,9 @@ function parseAnalyzeArguments(argumentsList) {
     url: null,
     cdp: null,
     target: null,
-    viewport: { width: 1440, height: 900 },
+    viewport: null,
+    responsive: false,
+    reviewCommand: null,
     timeoutMs: 30_000,
     settleMs: 250,
     chromePath: null,
@@ -111,6 +117,8 @@ function parseAnalyzeArguments(argumentsList) {
     const argument = argumentsList[index];
     if (argument === "-h" || argument === "--help") options.help = true;
     else if (argument === "--headed") options.headed = true;
+    else if (argument === "--responsive") options.responsive = true;
+    else if (argument === "--review-command") options.reviewCommand = optionValue(argumentsList, index++, argument);
     else if (argument === "--no-screenshots") options.screenshots = false;
     else if (argument === "--json") options.json = true;
     else if (argument === "--url") options.url = optionValue(argumentsList, index++, argument);
@@ -131,6 +139,9 @@ function parseAnalyzeArguments(argumentsList) {
     throw new CliError("--fail-on must be one of: none, warn, error");
   }
   if (options.target && !options.cdp) throw new CliError("--target requires --cdp");
+  if (options.responsive && options.viewport) throw new CliError("--responsive cannot be combined with --viewport");
+  if (options.reviewCommand && !options.screenshots) throw new CliError("--review-command requires screenshots. Remove --no-screenshots.");
+  options.viewport ??= { width: 1440, height: 900 };
   if (options.cdp && options.chromePath) throw new CliError("--chrome cannot be combined with --cdp");
   if (options.cdp && options.headed) throw new CliError("--headed cannot be combined with --cdp");
   if (!options.help && !options.url && !options.cdp) {
@@ -190,10 +201,26 @@ function humanReport(report, outputPath) {
     `UXly ${report.score}/100 — ${report.title || report.url}`,
     `${counts.error} errors, ${counts.warn} warnings, ${counts.info} info — ${report.contrastMethod}`,
   ];
+  lines.push(Object.entries(report.scoring.dimensions).map(([name, part]) => `${name} ${part.score}`).join(" · "));
+  const { pairedElements, fallbackElements, unverifiedElements } = report.contrastCoverage;
+  lines.push(`Contrast evidence  ${pairedElements} pixel pairs, ${fallbackElements} estimates, ${unverifiedElements} unverified`);
+  if (report.scoring.cap) lines.push(report.scoring.cap.reason);
+  if (report.viewportReports) {
+    for (const view of report.viewportReports) {
+      const { error, warn } = view.summary.findingCounts;
+      lines.push(`${view.viewport.width}×${view.viewport.height}  ${view.score}/100  ${error} errors, ${warn} warnings`);
+    }
+    lines.push(`Lowest-scoring viewport (${report.execution.viewport.width}px)`);
+  }
   for (const finding of report.findings.slice(0, 20)) {
     lines.push(`${finding.severity.toUpperCase().padEnd(5)} ${finding.category}: ${finding.message}`);
   }
   if (report.findings.length > 20) lines.push(`… ${report.findings.length - 20} additional findings in the JSON report`);
+  for (const view of report.viewportReports ?? [report]) {
+    for (const observation of view.review?.observations ?? []) {
+      lines.push(`REVIEW ${view.viewport.width}px [${observation.evidence.join(", ")}] ${observation.message}`);
+    }
+  }
   if (outputPath) lines.push(`Report: ${resolve(outputPath)}`);
   return lines.join("\n");
 }
@@ -255,34 +282,48 @@ async function runAnalyze(options) {
     await cdp.send("Page.enable", {}, sessionId);
     await cdp.send("Runtime.enable", {}, sessionId);
     await cdp.send("Page.bringToFront", {}, sessionId);
-    await cdp.send("Emulation.setDeviceMetricsOverride", {
-      width: options.viewport.width,
-      height: options.viewport.height,
-      deviceScaleFactor: 1,
-      mobile: false,
-    }, sessionId);
-
-    if (url) {
-      const navigation = await cdp.send("Page.navigate", { url }, sessionId);
-      if (navigation.errorText) throw new Error(`Navigation failed: ${navigation.errorText}`);
+    const viewports = [{ ...options.viewport, mobile: false }];
+    if (options.responsive) {
+      viewports.push({ width: 768, height: 1024, mobile: false }, { width: 390, height: 844, mobile: true });
     }
-    await waitForDocument(cdp, sessionId, options.timeoutMs);
-    await settleDocument(cdp, sessionId, options.settleMs);
-
-    const rawReport = await analyzePage(cdp, sessionId, { screenshots: options.screenshots });
+    const layouts = [];
+    const views = [];
+    // Keep the same page state and compare each width to its wider peers.
+    for (const viewport of viewports) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { ...viewport, deviceScaleFactor: 1 }, sessionId);
+      if (url && !views.length) {
+        const navigation = await cdp.send("Page.navigate", { url }, sessionId);
+        if (navigation.errorText) throw new Error(`Navigation failed: ${navigation.errorText}`);
+      }
+      await waitForDocument(cdp, sessionId, options.timeoutMs);
+      await settleDocument(cdp, sessionId, options.settleMs);
+      if (options.responsive) layouts.push({ viewport, layout: await captureLayout(cdp, sessionId) });
+      let screenshot;
+      const view = await analyzePage(cdp, sessionId, {
+        screenshots: options.screenshots,
+        layoutFindings: options.responsive ? compareLayouts(layouts).at(-1) : [],
+        onScreenshot: png => { screenshot = png; },
+      });
+      if (options.reviewCommand) {
+        view.review = await reviewPage(cdp, sessionId, view, screenshot, options.reviewCommand);
+      }
+      views.push({ ...view, viewport });
+    }
+    const worst = views.reduce((lowest, view) => view.score < lowest.score ? view : lowest);
     const report = {
       schemaVersion: "1.0",
       uxlyVersion: packageMetadata.version,
-      ...rawReport,
+      ...worst,
+      ...(options.responsive ? { viewportReports: views } : {}),
       execution: {
         browserMode,
-        viewport: options.viewport,
+        viewport: worst.viewport,
         screenshots: options.screenshots,
         elapsedMs: Date.now() - startedAt,
       },
     };
     await writeOutputs(report, options);
-    return reachedThreshold(report.findings, options.failOn) ? 1 : 0;
+    return views.some(view => reachedThreshold(view.findings, options.failOn)) ? 1 : 0;
   } finally {
     if (sessionId && options.cdp) {
       await cdp.send("Emulation.clearDeviceMetricsOverride", {}, sessionId).catch(() => {});

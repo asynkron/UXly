@@ -34,20 +34,46 @@ const sites = new Map([
   ["stripe-checkout", ["stripe.com/payments/checkout", /Stripe Checkout/i]],
 ]);
 
+// Pair the W3C examples with their repairs. The last two sites provide
+// controls for deliberate visual experimentation and sparse layouts.
+const challenges = new Map([
+  ...["home", "news", "tickets", "survey"].flatMap(page => [
+    [`${page}-before`, [`www.w3.org/WAI/demos/bad/before/${page}.html`, new RegExp(`inaccessible ${page} page`, "i")]],
+    [`${page}-after`, [`www.w3.org/WAI/demos/bad/after/${page}.html`, new RegExp(`\\baccessible ${page} page`, "i")]],
+  ]),
+  ["inyerface", ["userinyerface.com/", /User Inyerface/i]],
+  ["inyerface-form", ["userinyerface.com/game.html", /User Inyerface/i]],
+  ["arngren", ["www.arngren.net/", /ATV.*drone|Arngren/i]],
+  ["yale", ["www.art.yale.edu/", /Yale School of Art/i]],
+  ["berkshire", ["www.berkshirehathaway.com/", /Berkshire Hathaway/i]],
+]);
+
+// Separate follow-up pages test hypotheses found in the initial comparison.
+const followups = new Map([
+  ["wiki", ["www.wikipedia.org/", /Wikipedia/i]],
+  ["duck", ["duckduckgo.com/", /DuckDuckGo/i]],
+  ["login", ["github.com/login", /GitHub/i]],
+  ["example", ["example.com/", /Example Domain/i]],
+  ["gov", ["www.gov.uk/", /GOV.UK/i]],
+  ["w3c", ["www.w3.org/", /W3C/i]],
+]);
+
 const { values, positionals } = parseArgs({
-  options: { list: { type: "boolean" }, narrow: { type: "boolean" } },
+  options: { list: { type: "boolean" }, narrow: { type: "boolean" }, challenge: { type: "boolean" }, followup: { type: "boolean" } },
   allowPositionals: true,
 });
-const ids = positionals.length ? [...new Set(positionals)] : [...sites.keys()];
+if (values.challenge && values.followup) throw new Error("Choose one suite per run.");
+const suite = values.challenge ? challenges : values.followup ? followups : sites;
+const ids = positionals.length ? [...new Set(positionals)] : [...suite.keys()];
 for (const id of ids) {
-  if (!sites.has(id)) throw new Error(`Unknown site "${id}". Use --list to see available IDs.`);
+  if (!suite.has(id)) throw new Error(`Unknown site "${id}". Use ${values.challenge ? "--challenge " : values.followup ? "--followup " : ""}--list to see available IDs.`);
 }
 const viewport = values.narrow
   ? { width: 390, height: 844, mobile: true }
   : { width: 1440, height: 900, mobile: false };
 
 async function scan(cdp, id, directory) {
-  const [address, titlePattern] = sites.get(id);
+  const [address, titlePattern] = suite.get(id);
   const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
   try {
     const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
@@ -64,7 +90,7 @@ async function scan(cdp, id, directory) {
       return { title: document.title, length: document.body.innerText.trim().length,
         status: performance.getEntriesByType("navigation")[0]?.responseStatus };
     })()`);
-    if (page.status >= 400 || !titlePattern.test(page.title) || page.length < 100) {
+    if (page.status >= 400 || !titlePattern.test(page.title) || page.length < (values.followup ? 15 : 100)) {
       throw new Error(`Unexpected page ${JSON.stringify(page)}`);
     }
     const capture = await send("Page.captureScreenshot", { format: "png" });
@@ -73,7 +99,11 @@ async function scan(cdp, id, directory) {
     await writeFile(join(directory, id + ".png"), Buffer.from(capture.data, "base64"));
     await writeFile(join(directory, id + ".json"), JSON.stringify({ ...report, viewport }, null, 2));
     const { error, warn } = report.summary.findingCounts;
-    console.log(`${id}  ${error} errors  ${warn} warnings  ${report.analyses.unverifiedContrast.length} unverified contrast`);
+    const { labels, contrast, unverifiedContrast } = report.analyses;
+    const details = values.challenge
+      ? `  ${report.score}/100  ${labels.length} unlabeled controls  ${contrast.length} low-contrast elements`
+      : "";
+    console.log(`${id}  ${error} errors  ${warn} warnings  ${unverifiedContrast.length} unverified contrast${details}`);
   } finally {
     await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
   }
@@ -106,7 +136,7 @@ async function run() {
 }
 
 if (values.list) {
-  for (const id of ids) console.log(`${id}\thttps://${sites.get(id)[0]}`);
+  for (const id of ids) console.log(`${id}\thttps://${suite.get(id)[0]}`);
 } else {
   await run();
 }

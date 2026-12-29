@@ -2,10 +2,68 @@ import assert from "node:assert/strict";
 import { analyzePage, settleDocument } from "../lib/analyze-page.mjs";
 import { readingCases } from "./reading-cases.mjs";
 import { commerceCases } from "./commerce-cases.mjs";
+import { hierarchyCases } from "./hierarchy-cases.mjs";
+import { interactionCases } from "./interaction-cases.mjs";
+import { responsiveCases } from "./responsive-cases.mjs";
+import { scoringCases } from "./scoring-cases.mjs";
 
 // Small, offline reproductions of layouts from the live-site review. Keep
 // controls with real defects alongside the clean cases so silence cannot pass.
 const fixtures = [
+  ...scoringCases,
+  ...hierarchyCases,
+  ...interactionCases,
+  ...responsiveCases,
+  {
+    name: "frequency inventories include singletons and separate the viewport from the page",
+    html: `<main><h1>Title</h1><a href="/">Details</a>
+      <div aria-hidden="true"><button>Hidden example</button></div>
+      <div style="margin-top:1100px"><button style="padding:10px">Tail</button></div></main>`,
+    verify(report) {
+      const { page, viewport } = report.analyses.frequencies;
+      assert.equal(page.tags.button, 1);
+      assert.equal(page.tags.a, 1);
+      assert.equal(page.headingGroups.h1, 1);
+      assert.equal(viewport.tags.button, undefined);
+      assert.equal(viewport.headingGroups.h1, 1);
+    },
+  },
+  ...[false, true].map(screenshots => ({
+    name: `WCAG large text uses point thresholds in ${screenshots ? "masked" : "DOM"} contrast`,
+    screenshots,
+    html: `<style>p{color:#888}</style>
+      <div><p class="regular" style="font-size:20px">Regular text</p></div>
+      <section><p class="bold" style="font-weight:bold">Bold text</p></section>
+      <article><p style="font-size:18pt">Large regular text</p></article>
+      <aside><p style="font:bold 14pt Arial">Large bold text</p></aside>`,
+    expected: ["low-contrast", "low-contrast"],
+    verify: report => assert.deepEqual(report.analyses.contrast.map(c => [c.selector, c.required]),
+      [["p.regular", 4.5], ["p.bold", 4.5]]),
+  })),
+  {
+    name: "form names require real references and allow image submit text",
+    html: `<span id="label">Search</span><input aria-labelledby="label">
+      <input class="missing" aria-labelledby="absent">
+      <input type="image" alt="Search" width="60" height="32"
+        src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='32'/%3E">`,
+    expected: ["missing-label"],
+    verify: report => assert.equal(report.analyses.labels[0].selector, "input.missing"),
+  },
+  {
+    name: "a changing digit is unverified while stable white on white still fails",
+    screenshots: true,
+    html: `<p class="stable" style="color:white">Invisible <span class="clock">00:00</span></p>
+      <script>const clock = document.querySelector(".clock");
+        new MutationObserver((changes, observer) => {
+          observer.disconnect();
+          clock.textContent = "00:01";
+        }).observe(clock, { attributes:true, attributeFilter:["style"] });</script>`,
+    expected: ["low-contrast"],
+    verify(report) {
+      assert.deepEqual(report.analyses.unverifiedContrast, ["span.clock"]);
+      assert.equal(report.analyses.contrast[0].selector, "p.stable");
+    },
+  },
   ...readingCases,
   ...commerceCases,
   {
@@ -126,7 +184,13 @@ const fixtures = [
 export async function testCalibration(cdp, sessionId) {
   await cdp.send("Page.navigate", { url: "about:blank" }, sessionId);
   const { frameTree } = await cdp.send("Page.getFrameTree", {}, sessionId);
-  for (const { name, html, screenshots = false, expected = [], verify } of fixtures) {
+  const standard = { width: 1000, height: 800, mobile: false };
+  let current = standard;
+  for (const { name, html, screenshots = false, expected = [], verify, viewport = standard } of fixtures) {
+    if (viewport !== current) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { deviceScaleFactor: 1, ...viewport }, sessionId);
+      current = viewport;
+    }
     await cdp.send("Page.setDocumentContent", {
       frameId: frameTree.frame.id,
       html: `<!doctype html><style>body{margin:40px;background:white;color:#111;font:16px/1.5 Arial}</style>${html}`,

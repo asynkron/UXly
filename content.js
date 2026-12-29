@@ -85,6 +85,11 @@
     return false;
   }
 
+  function directTextSnapshot(el) {
+    return JSON.stringify(Array.from(el.childNodes).filter(node => node.nodeType === Node.TEXT_NODE)
+      .map(node => node.data));
+  }
+
   function directTextRects(el) {
     const rects = [];
     for (const node of el.childNodes) {
@@ -902,7 +907,14 @@
 
   // ─── Analysis: WCAG Contrast ──────────────────────────────
 
-  function analyzeContrast(elements, unverified) {
+  function isLargeText(styles) {
+    // WCAG's 18pt regular / 14pt bold thresholds are in points. Computed
+    // font sizes are CSS pixels, with 96px per inch and 72pt per inch.
+    const points = parseFloat(styles.fontWeight) >= 700 ? 14 : 18;
+    return parseFloat(styles.fontSize) >= points * 96 / 72;
+  }
+
+  function analyzeContrast(elements, unverified, coverage) {
     const issues = [];
     for (const item of elements) {
       if (!hasDirectText(item.el)) continue;
@@ -919,9 +931,8 @@
         continue;
       }
       const ratio = contrastRatio(relativeLuminance(fg), relativeLuminance(bg));
-      const fontSize = parseFloat(item.styles.fontSize);
-      const fontWeight = parseInt(item.styles.fontWeight) || 400;
-      const isLarge = fontSize >= 18 || (fontSize >= 14 && fontWeight >= 700);
+      coverage.fallbackElements++;
+      const isLarge = isLargeText(item.styles);
       const required = isLarge ? 3 : 4.5;
       if (ratio < required) {
         issues.push({
@@ -982,7 +993,7 @@
           (parseFloat(item.styles.borderTopWidth) > 0 && item.styles.borderTopStyle !== "none") ||
           [item.styles.paddingTop, item.styles.paddingRight, item.styles.paddingBottom, item.styles.paddingLeft]
             .some((value) => parseFloat(value) > 0);
-        if (!hasBox) continue;
+        if (!hasBox && !item.el.querySelector("img, svg, picture")) continue;
       }
       // Skip textareas and text inputs — they often auto-grow on focus/input
       if (item.tag === "textarea") continue;
@@ -1226,6 +1237,9 @@
       const hasHiddenOverflow = s.overflow.includes("hidden") ||
         s.overflowX === "hidden" || s.overflowY === "hidden";
       if (!hasHiddenOverflow) continue;
+      // Intentionally clipped skip links become visible on focus.
+      if (item.el.matches(".sr-only, .visually-hidden") &&
+          (getComputedStyle(item.el).clip !== "auto" || getComputedStyle(item.el).clipPath !== "none")) continue;
 
       const hClipped = item.scrollWidth > item.clientWidth + 1;
       const vClipped = item.scrollHeight > item.clientHeight + 1;
@@ -1312,9 +1326,18 @@
           // Where possible, confirm the blocker wins the browser's hit test.
           const x = (interactive.rect.left + interactive.rect.right) / 2;
           const y = (interactive.rect.top + interactive.rect.bottom) / 2;
-          if (x >= 0 && x < vw && y >= 0 && y < window.innerHeight &&
-              !blocker.el.contains(document.elementFromPoint(x, y))) continue;
+          const inView = x >= 0 && x < vw && y >= 0 && y < window.innerHeight;
+          if (inView && !blocker.el.contains(document.elementFromPoint(x, y))) continue;
+          const form = interactive.el.form;
+          // A modal intentionally shields the page. Only cap the score for
+          // a sole submit control confirmed unreachable at five hit points.
+          const blockedSubmit = Boolean(inView && form && interactive.el.type === "submit" &&
+            !document.querySelector('dialog[open], [aria-modal="true"]') &&
+            Array.from(form.elements).filter(el => el.type === "submit" && !el.disabled && isVisible(el)).length === 1 &&
+            [-1, 1].every(dx => [-1, 1].every(dy => blocker.el.contains(document.elementFromPoint(
+              x + dx * interactive.rect.width * 0.35, y + dy * interactive.rect.height * 0.35)))));
           blockedInteractive.push({
+            blockedSubmit,
             blockedSelector: interactive.selector,
             blockerSelector: blocker.selector,
             blockerZ: blocker.z, interactiveZ: interactive.z,
@@ -1818,6 +1841,16 @@
 
   // ─── Analysis: Form Labels ────────────────────────────────
 
+  function hasLabelContent(node) {
+    return node?.textContent.trim() || node?.getAttribute("aria-label")?.trim() ||
+      node?.alt?.trim() || node?.querySelector("img[alt]")?.alt.trim();
+  }
+
+  function hasExplicitName(el) {
+    return el.getAttribute("aria-label")?.trim() || el.getAttribute("title")?.trim() ||
+      el.getAttribute("aria-labelledby")?.split(/\s+/).some(id => id && hasLabelContent(document.getElementById(id)));
+  }
+
   function analyzeFormLabels(elements) {
     const inputs = elements.filter((item) => {
       if (!["input", "select", "textarea"].includes(item.tag)) return false;
@@ -1830,14 +1863,9 @@
     const issues = [];
     for (const item of inputs) {
       const el = item.el;
-      // Check label[for]
-      if (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) continue;
-      // Check wrapping label
-      if (el.closest("label")) continue;
-      // Check aria attributes
-      if (el.getAttribute("aria-label")) continue;
-      if (el.getAttribute("aria-labelledby")) continue;
-      if (el.getAttribute("title")) continue;
+      if (Array.from(el.labels || []).some(hasLabelContent)) continue;
+      if (el.type === "image" && el.alt?.trim()) continue;
+      if (hasExplicitName(el)) continue;
 
       issues.push({
         selector: item.selector, tag: item.tag,
@@ -2568,7 +2596,325 @@
     }];
   }
 
+  function analyzeVisualHierarchy(elements) {
+    const issues = [];
+    const width = innerWidth, height = innerHeight;
+    const visible = elements.filter(({ rect: r }) =>
+      r.right > 0 && r.bottom > 0 && r.left < width && r.top < height);
+    const byElement = new Map(visible.map(item => [item.el, item]));
+
+    // Sample text and media footprints on a 16px grid. Count overlaps once
+    // and leave empty space inside full-width text containers unoccupied.
+    const columns = Math.max(1, Math.round(width / 16));
+    const rows = Math.max(1, Math.round(height / 16));
+    const occupied = new Uint8Array(columns * rows);
+    function mark(rect) {
+      const left = Math.max(0, Math.round(rect.left / 16));
+      const right = Math.min(columns, Math.round(rect.right / 16));
+      const bottom = Math.min(rows, Math.round(rect.bottom / 16));
+      if (right <= left) return;
+      for (let y = Math.max(0, Math.round(rect.top / 16)); y < bottom; y++) {
+        occupied.fill(1, y * columns + left, y * columns + right);
+      }
+    }
+
+    const images = [], headingRatios = [];
+    const saturatedColors = new Set();
+    let textBlocks = 0, indistinctHeadings = 0;
+    for (const { el, tag, rect, styles } of visible) {
+      if (hasDirectText(el)) {
+        const rects = directTextRects(el).filter(r => r.width > 2 && r.height > 2 &&
+          r.right > 0 && r.bottom > 0 && r.left < width && r.top < height);
+        if (rects.length) {
+          textBlocks++;
+          rects.forEach(mark);
+          const color = parseColor(styles.color);
+          if (color && Math.max(color.r, color.g, color.b) - Math.min(color.r, color.g, color.b) >= 100) {
+            saturatedColors.add(styles.color);
+          }
+        }
+      }
+      if (tag === "img" && el.naturalWidth) {
+        mark(rect);
+        const w = Math.min(width, rect.right) - Math.max(0, rect.left);
+        const h = Math.min(height, rect.bottom) - Math.max(0, rect.top);
+        // Exclude icons and structured data cells, including comparison tables.
+        if (w >= 40 && h >= 40 && !el.closest('[role="grid"], [role="table"], table:has(th)')) {
+          images.push({ area: w * h, column: Math.round(rect.left / 8) + "/" + Math.round(rect.width / 8) });
+        }
+      }
+
+      // Compare a heading with its own paragraph. Weight, color, decoration
+      // and spacing can establish hierarchy even when sizes match.
+      if (!/^h[1-6]$/.test(tag) || el.childElementCount || !hasDirectText(el)) continue;
+      const next = byElement.get(el.nextElementSibling);
+      if (next?.tag !== "p" || !hasDirectText(next.el)) continue;
+      const size = parseFloat(next.styles.fontSize);
+      if (!size) continue;
+      const ratio = parseFloat(styles.fontSize) / size;
+      headingRatios.push(ratio);
+      const gap = next.rect.top - rect.bottom;
+      if (ratio > 1.05 || gap < 0 || gap > size / 2 || Math.abs(rect.left - next.rect.left) > 2) continue;
+      const a = getComputedStyle(el), b = getComputedStyle(next.el);
+      if (["fontWeight", "fontFamily", "fontStyle", "color", "backgroundColor", "textTransform",
+        "textDecorationLine", "letterSpacing", "textAlign", "borderBottomWidth", "borderTopWidth"]
+        .every(prop => a[prop] === b[prop])) indistinctHeadings++;
+    }
+
+    const columnsByImage = Map.groupBy(images, image => image.column);
+    const largest = images.reduce((max, image) => Math.max(max, image.area), 0);
+    const metrics = {
+      textBlocks,
+      saturatedTextColors: saturatedColors.size,
+      imageCount: images.length,
+      imagesPerMegapixel: Math.round(images.length * 1e6 / Math.max(1, width * height)),
+      whitespacePercent: Math.round(100 * (1 - occupied.reduce((a, b) => a + b, 0) / occupied.length)),
+      competingImages: images.filter(image => image.area >= largest / 4).length,
+      alignedImagePercent: Math.round(100 * images.filter(image =>
+        columnsByImage.get(image.column).length >= 2).length / Math.max(1, images.length)),
+      headingPairs: headingRatios.length,
+      medianHeadingToBodyRatio: Math.round(100 * median(headingRatios)) / 100,
+      indistinctHeadings,
+    };
+    if (metrics.imagesPerMegapixel >= 18 && metrics.competingImages >= 12 && textBlocks >= 12 &&
+        metrics.whitespacePercent < 55 && metrics.alignedImagePercent < 50) {
+      issues.push({ category: "visual-clutter", severity: "warn",
+        message: `${metrics.competingImages} images compete for attention alongside ${textBlocks} text blocks in the viewport. Only ${metrics.alignedImagePercent}% of images share a column and width. Group related items, align columns and leave space between groups.` });
+    }
+    if (indistinctHeadings >= 3 && indistinctHeadings >= headingRatios.length * 0.75) {
+      issues.push({ category: "weak-heading-hierarchy", severity: "warn",
+        message: `${indistinctHeadings} headings closely match the paragraphs beneath them in size, weight and styling, with little separation. Use stronger type or more space to distinguish sections.` });
+    }
+    return { metrics, issues };
+  }
+
+  function analyzeInteractionClarity(elements) {
+    const issues = [];
+    const actions = elements.filter(item => item.el.matches('a, button, [role="link"], [role="button"]') &&
+      isPointerTarget(item) && !item.el.closest('[aria-disabled="true"], [aria-hidden="true"], pre, code'));
+    const ratio = (a, b) => contrastRatio(relativeLuminance(a), relativeLuminance(b));
+    const label = el => (el.innerText ?? el.textContent ?? "").trim().replace(/\s+/g, " ").slice(0, 60);
+
+    // A delegated click listener cannot be inferred from markup. Only
+    // report the observable mismatch between visual and keyboard cues.
+    for (const { el, styles, rect, selector } of elements) {
+      if (!el.matches("div, span") || el.tabIndex >= 0 || el.childElementCount ||
+          el.closest("a, button, label, summary, [role], [tabindex], [contenteditable]") ||
+          rect.height < 24 || rect.height > 72 || rect.width < 48 || rect.width > 340 ||
+          parseFloat(styles.paddingLeft) < 8 || parseFloat(styles.paddingRight) < 8 ||
+          parseFloat(styles.borderRadius) < 2 || isTransparent(styles.backgroundColor) ||
+          !hasDirectText(el) || getComputedStyle(el).cursor !== "pointer") continue;
+      if (document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === el) {
+        issues.push({ category: "button-without-semantics", severity: "warn", selector,
+          message: `"${selector}" looks clickable but has no control role or keyboard focus. Use a button for an action or remove the pointer cue.` });
+      }
+    }
+
+    function checkImageControl({ el, selector, rect }) {
+      if (!el.matches('button, a[href], [role="button"], [role="link"]') ||
+          !el.querySelector("img, svg") || label(el) || hasExplicitName(el) ||
+          Array.from(el.labels || []).some(hasLabelContent)) return;
+      // Skipped content-visibility:auto subtrees can have a box but no
+      // rendered text or accessibility node until the user scrolls.
+      if (el.checkVisibility?.({ contentVisibilityAuto: true }) === false) return;
+      const parts = el.querySelectorAll("img, svg, [aria-label], [aria-labelledby]");
+      if (Array.from(parts).some(node => !node.closest('[aria-hidden="true"], [hidden]') &&
+          (hasExplicitName(node) || node.alt?.trim() || node.querySelector("title")?.textContent.trim()))) return;
+      issues.push({ category: "unnamed-image-control", severity: "error", selector, rect, uxlyId: getUxlyId(el),
+        message: `"${selector}" at (${rect.left}, ${rect.top}) contains only graphics with no detectable control name. Add a descriptive label or text alternative.` });
+    }
+
+    function checkInlineLink({ el, selector }) {
+      const parent = el.parentElement;
+      if (!el.matches("a[href]") || el.childElementCount || !label(el) ||
+          el.closest("nav, [role=navigation]") || !Array.from(parent.childNodes).some(node =>
+            node.nodeType === Node.TEXT_NODE && /\p{L}{2}/u.test(node.textContent))) return;
+      const s = getComputedStyle(el), p = getComputedStyle(parent);
+      if (s.display !== "inline" || /flex|grid/.test(p.display) || s.textDecorationLine !== "none" ||
+          s.font !== p.font || s.borderBottomWidth !== "0px" || s.boxShadow !== "none" ||
+          !isTransparent(s.backgroundColor) || s.backgroundImage !== "none" ||
+          ["::before", "::after"].some(part => getComputedStyle(el, part).content !== "none")) return;
+      const bg = getEffectiveBackgroundColor(parent);
+      if (!bg) return;
+      const link = getEffectiveTextColor(el, bg), text = getEffectiveTextColor(parent, bg);
+      if (!link || !text) return;
+      const contrast = ratio(link, text);
+      const adjacent = direction => {
+        let node = el[direction];
+        while (node?.nodeType === Node.TEXT_NODE && !node.textContent.trim()) node = node[direction];
+        return node?.nodeType === Node.ELEMENT_NODE ? node : null;
+      };
+      const cue = [adjacent("previousSibling"), adjacent("nextSibling")].find(node =>
+        node?.matches("u, span, em, strong") && !node.matches("[role], [tabindex], [onclick]") &&
+        !node.children.length && isVisible(node) && getComputedStyle(node).textDecorationLine.includes("underline") &&
+        Math.max(node.getBoundingClientRect().left - el.getBoundingClientRect().right,
+          el.getBoundingClientRect().left - node.getBoundingClientRect().right) <= parseFloat(s.fontSize) &&
+        Math.abs(node.getBoundingClientRect().top - el.getBoundingClientRect().top) < 3);
+      const title = `"${selector}" (“${label(el)}”)`;
+      if (cue && contrast < 3) {
+        issues.push({ category: "misleading-link-cue", severity: "warn", selector, cue: getSelector(cue),
+          message: `The underline is on “${label(cue)}”, which lacks link semantics. Underline the adjacent link ${title} instead.` });
+      } else {
+        issues.push({ category: "indistinct-inline-link", severity: contrast < 3 ? "warn" : "info", selector,
+          textContrast: +contrast.toFixed(2),
+          message: `${title} lacks a non-color cue in prose (${contrast.toFixed(2)}:1 against surrounding text). Consider underlining it and check hover and focus styles.` });
+      }
+    }
+
+    // Restrict the comparison to a shared action row, including wrapped cells.
+    const cancel = actions.filter(item => /^cancel$/i.test(label(item.el)));
+    for (const item of actions) {
+      checkImageControl(item);
+      checkInlineLink(item);
+      const { el, selector, rect } = item;
+      if (el.matches('button, a[href], [role="button"]') && getComputedStyle(el).cursor === "not-allowed" &&
+          Number(item.styles.opacity) <= 0.6 && !el.closest(':disabled, [aria-disabled="true"]')) {
+        issues.push({ category: "conflicting-disabled-state", severity: "warn", selector,
+          message: `"${selector}" looks disabled, but exposes an enabled control. Check keyboard behavior and the disabled state.` });
+      }
+      if (!/^(next|continue)$/i.test(label(el))) continue;
+      const back = cancel.find(other => {
+        const r = other.rect;
+        const gap = Math.max(r.left - rect.right, rect.left - r.right);
+        const group = el.parentElement.parentElement;
+        return gap >= 0 && gap <= 120 && Math.abs(r.top + r.bottom - rect.top - rect.bottom) <= 12 &&
+          r.width * r.height > 1.5 * rect.width * rect.height &&
+          el.closest("form, article, section, dialog") === other.el.closest("form, article, section, dialog") &&
+          (el.parentElement === other.el.parentElement || (group && !group.matches("body, main") && group.contains(other.el)));
+      });
+      if (!back || isTransparent(back.styles.backgroundColor)) continue;
+      const bg = getEffectiveBackgroundColor(el), fill = getEffectiveBackgroundColor(back.el);
+      const fg = bg && getEffectiveTextColor(el, bg);
+      if (fg && fill && ratio(fg, bg) < 3 && ratio(fill, bg) >= 3) {
+        issues.push({ category: "inverted-action-hierarchy", severity: "warn", selector, cancel: back.selector,
+          message: `“${label(el)}” (${selector}) has only ${ratio(fg, bg).toFixed(2)}:1 text contrast beside a larger filled Cancel action. Check which action should stand out.` });
+      }
+    }
+    return { issues };
+  }
+
+  function analyzeResponsiveLayout(elements) {
+    const issues = [];
+    // In quirks mode the body can carry the page's full scroll width.
+    const root = document.scrollingElement || document.documentElement;
+    const width = Math.min(innerWidth, root.clientWidth || innerWidth);
+    const pageWidth = root.scrollWidth;
+    const scale = window.visualViewport?.scale || 1;
+    const control = "a[href],button,input,select,textarea,[role=button],[role=link],[role=tab]";
+    const excluded = '[inert],[aria-hidden=true],[aria-roledescription="carousel"],[aria-roledescription="slide"]';
+    const eligible = elements.filter(item => !item.el.closest(excluded));
+    const metrics = { layoutWidth: width, pageWidth, scale, offscreenControls: 0 };
+
+    // Ignore decorative spill and the contents of local scrollers or clips.
+    if (pageWidth > width + EDGE_TOLERANCE) {
+      const rtl = getComputedStyle(root).direction === "rtl";
+      const exceeds = rect => rtl ? rect.left + scrollX < -EDGE_TOLERANCE
+        : rect.right + scrollX > width + EDGE_TOLERANCE;
+      const outside = eligible.filter(({ el, rect, styles }) => {
+        if (!exceeds(rect) || styles.position === "fixed") return false;
+        const isControl = el.matches(control);
+        if (!isControl && !directTextRects(el).some(exceeds)) return false;
+        for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+          const s = getComputedStyle(p);
+          if (s.position === "fixed" || (s.overflowX !== "visible" && !exceeds(p.getBoundingClientRect()))) return false;
+        }
+        if (isControl && (rtl ? rect.right + scrollX <= 0 : rect.left + scrollX >= width)) {
+          metrics.offscreenControls++;
+        }
+        return true;
+      });
+      if (outside.length) {
+        const example = outside.find(item => item.el.matches(control)) ?? outside[0];
+        issues.push({ category: "horizontal-overflow", severity: "warn", selector: example.selector,
+          message: `Page content extends outside the ${width}px layout. The page is ${pageWidth}px wide and ${metrics.offscreenControls} controls are entirely outside the initial horizontal view. Check "${example.selector}" and constrain wide content locally.` });
+      }
+    }
+
+    // A mobile browser can shrink an entire desktop layout to fit the screen,
+    // leaving no horizontal scrollbar. Check the actual scale, not just metadata.
+    if (scale < 0.8 && width * scale <= 700 && eligible.some(item => hasDirectText(item.el))) {
+      issues.push({ category: "mobile-scale", severity: "warn",
+        message: `The browser displays a ${width}px layout at ${Math.round(scale * 100)}% scale. Check the viewport meta tag and use responsive widths so text remains readable.` });
+    }
+
+    const targets = new Map(eligible.filter(item => item.el.matches(control) && isPointerTarget(item))
+      .map(item => [item.el, item]));
+    const tiny = new Map();
+    for (const { el, styles } of eligible) {
+      const size = parseFloat(styles.fontSize);
+      if (!(size > 0 && size < 11) || el.closest("sup,sub,pre,code")) continue;
+      const owner = el.closest(control + ",label");
+      if (!owner || !(targets.has(owner) || owner.control)) continue;
+      const text = Array.from(el.childNodes).filter(node => node.nodeType === Node.TEXT_NODE)
+        .map(node => node.textContent).join("");
+      if (!/[\p{L}\p{N}].*[\p{L}\p{N}]/u.test(text)) continue;
+      // Skip hidden accessibility labels and text behind another surface.
+      const painted = directTextRects(el).some(r => r.width > 2 && r.height > 2 &&
+        owner.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)));
+      if (painted) tiny.set(owner, Math.min(tiny.get(owner) ?? Infinity, size));
+    }
+    metrics.tinyControls = tiny.size;
+    if (tiny.size) {
+      const selector = getSelector(tiny.keys().next().value);
+      issues.push({ category: "tiny-ui-text", severity: "warn", selector,
+        message: `Control text below 11px appears on ${tiny.size} visible controls, including "${selector}". The smallest text is ${Math.min(...tiny.values())}px. Increase the label size for legibility.` });
+    }
+
+    // Require a direct peer to win the center hit test and cover most of the
+    // target. The lower control must also participate in the hit stack.
+    const overlaps = [];
+    for (const { el, rect: r, selector } of targets.values()) {
+      if (el.getClientRects().length !== 1) continue;
+      const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+      if (x < 0 || y < 0 || x >= width || y >= innerHeight) continue;
+      const other = targets.get(document.elementFromPoint(x, y)?.closest(control));
+      if (!other || other.el === el || other.el.parentElement !== el.parentElement) continue;
+      const b = other.rect;
+      const overlapW = Math.min(r.right, b.right) - Math.max(r.left, b.left);
+      const overlapH = Math.min(r.bottom, b.bottom) - Math.max(r.top, b.top);
+      if (overlapW * overlapH < r.width * r.height * 0.65 || !document.elementsFromPoint(x, y).includes(el)) continue;
+      overlaps.push({ selector, coveringSelector: other.selector });
+    }
+    metrics.overlappingControls = overlaps.length;
+    if (overlaps.length) {
+      const { selector, coveringSelector } = overlaps[0];
+      issues.push({ category: "overlapping-controls", severity: "error", selector, overlaps,
+        message: `"${coveringSelector}" intercepts the center of "${selector}" and covers most of it. Separate the controls or hide the inactive one.` });
+    }
+    return { metrics, issues };
+  }
+
   // ─── Findings Engine ──────────────────────────────────────
+
+  // Observational data only. Unlike the consistency comparison this includes
+  // singleton roles. Keep page length separate from first-screen density.
+  function measureFrequencies(elements) {
+    function inventory() {
+      return { elements: 0, tags: {}, roles: {}, headingGroups: {}, textElements: 0, pointerTargets: 0 };
+    }
+    const page = inventory(), viewport = inventory();
+    function increment(counts, key) {
+      counts[key] = (Object.hasOwn(counts, key) ? counts[key] : 0) + 1;
+    }
+    for (const item of elements) {
+      const { tag, rect } = item;
+      const role = classifyRole(item);
+      const heading = /^h[1-6]$/.test(role) && classifyHeadingContext(item);
+      const text = hasDirectText(item.el);
+      const target = isPointerTarget(item);
+      function record(scope) {
+        scope.elements++;
+        increment(scope.tags, tag);
+        if (role) increment(scope.roles, role);
+        if (heading) increment(scope.headingGroups, heading);
+        if (text) scope.textElements++;
+        if (target) scope.pointerTargets++;
+      }
+      record(page);
+      if (rect.left < innerWidth && rect.right > 0 && rect.top < innerHeight && rect.bottom > 0) record(viewport);
+    }
+    return { page, viewport, width: innerWidth, height: innerHeight };
+  }
 
   function generateFindings(peers, elements, analyses, elementToComponent) {
     const findings = [];
@@ -2953,6 +3299,7 @@
         tightLineHeightFound.push(item);
       }
     }
+    analyses.tightLineHeight = tightLineHeightFound.map(item => item.selector);
     for (const item of tightLineHeightFound.slice(0, 5)) {
       const ratio = (parseFloat(item.styles.lineHeight) / parseFloat(item.styles.fontSize)).toFixed(2);
       findings.push({ severity: "warn", category: "tight-line-height",
@@ -3184,13 +3531,25 @@
       }
     }
 
+    findings.push(...analyses.visualHierarchy.issues, ...analyses.responsive.issues);
+    const interactions = Map.groupBy(analyses.interactionClarity.issues, issue => issue.category + issue.severity);
+    for (const group of interactions.values()) {
+      findings.push(...group.slice(0, 3));
+      if (group.length > 3) {
+        const { category, severity } = group[0];
+        findings.push({ category, severity,
+          message: `${group.length - 3} more examples of ${category}. See analyses.interactionClarity.issues.` });
+      }
+    }
+
     // Sort: errors first, then warns, then info
     const severityOrder = { error: 0, warn: 1, info: 2 };
     findings.sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity]);
 
     // Tag findings with componentId by extracting selector from message
     for (const f of findings) {
-      if (f.componentId) continue;
+      if (f.uxlyId) f.componentId = elementToComponent[f.uxlyId];
+      if (f.componentId || f.uxlyId) continue;
       // Messages reference selectors as "selector" (quoted)
       const m = f.message.match(/^"([^"]+)"/);
       if (m) {
@@ -3206,31 +3565,69 @@
 
   // ─── Scoring ──────────────────────────────────────────────
 
-  function computeScore(findings) {
-    // Group findings by category — only errors and warns count against the score
-    // Info findings are observations, not problems
-    const byCategory = {};
-    for (const f of findings) {
-      if (f.severity === "info") continue; // info doesn't penalize
-      if (!byCategory[f.category]) byCategory[f.category] = [];
-      byCategory[f.category].push(f);
+  function computeScore(findings, a) {
+    const weights = { readability: 25, hierarchy: 20, interaction: 20, layout: 20, consistency: 15 };
+    const dimensions = Object.fromEntries(Object.entries(weights).map(([key, weight]) =>
+      [key, { weight, score: 100, deductions: [] }]));
+
+    // Counts come from the underlying measurements, before the presentation
+    // layer groups repeated findings. Informational observations never score.
+    const counts = {
+      "low-contrast": a.contrast.length,
+      "missing-label": a.labels.length,
+      "tight-line-height": a.tightLineHeight.length,
+      "cramped-text": a.spacing.length,
+      "tiny-ui-text": a.responsive.metrics.tinyControls,
+      "overlapping-controls": a.responsive.metrics.overlappingControls,
+      "tiny-tap-target": a.tapTargets.tooSmall.length,
+      "blocked-interactive": a.zIndex.blockedInteractive.length,
+      "text-clipped": a.truncation.filter(t => t.type === "clipped").length,
+      "misaligned-siblings": a.alignment.length,
+      "inconsistent-gap": a.gaps.length,
+      "component-inconsistency": a.repeatedComponents.length,
+      "cramped-padding": a.crampedPadding.length,
+      "nested-scroll": a.nestedScroll.length,
+      "inconsistent-icon-size": a.icons.inconsistentWithinContext.length,
+      "misaligned-icon": a.icons.misaligned.length,
+      "breadcrumb-inconsistency": a.breadcrumbs.length,
+      "inconsistent-section-spacing": a.sectionSpacing.length,
+      "nested-panel": a.nestedPanels.length,
+      "adjacent-panels": a.adjacentPanels.length,
+    };
+    for (const issue of a.interactionClarity.issues) {
+      if (issue.severity !== "info") counts[issue.category] = (counts[issue.category] || 0) + 1;
     }
 
-    let deductions = 0;
-    const severityBase = { error: 5, warn: 2 };
-
-    for (const [category, items] of Object.entries(byCategory)) {
-      // First finding in a category gets full weight, subsequent get heavy diminishing
-      // This means 5 issues in one category ≈ 2 issues in different categories
-      for (let i = 0; i < items.length; i++) {
-        const base = severityBase[items[i].severity] || 0;
-        const diminish = 1 / (1 + i); // 1st: 100%, 2nd: 50%, 3rd: 33%, 4th: 25%
-        deductions += base * diminish;
-      }
+    function dimension(category) {
+      if (["low-contrast", "tight-line-height", "tiny-ui-text", "cramped-text", "missing-label"].includes(category)) return "readability";
+      if (["weak-heading-hierarchy", "visual-clutter", "color-sprawl", "inverted-action-hierarchy"].includes(category)) return "hierarchy";
+      if (["misleading-link-cue", "indistinct-inline-link", "unnamed-image-control", "blocked-interactive",
+        "button-without-semantics", "conflicting-disabled-state",
+        "overlapping-controls", "tiny-tap-target"].includes(category)) return "interaction";
+      if (["horizontal-overflow", "mobile-scale", "inconsistent-section-spacing", "misaligned-siblings",
+        "inconsistent-gap", "text-clipped", "nested-scroll", "cramped-padding", "nested-panel",
+        "adjacent-panels", "responsive-missing-submit", "oversized-navigation"].includes(category)) return "layout";
+      return "consistency";
     }
 
-    // Cap deductions at 100 — score is 0-100
-    return Math.max(0, Math.min(100, Math.round(100 - deductions)));
+    const impact = {
+      "misleading-link-cue": 36, "inverted-action-hierarchy": 30, "visual-clutter": 40,
+      "weak-heading-hierarchy": 24, "blocked-interactive": 32, "overlapping-controls": 32,
+      "horizontal-overflow": 24, "mobile-scale": 30, "responsive-missing-submit": 35,
+    };
+    const groups = Map.groupBy(findings.filter(f => f.severity !== "info"), f => f.category);
+    for (const [category, items] of groups) {
+      const count = counts[category] ?? items.length;
+      const base = impact[category] ?? (items.some(f => f.severity === "error") ? 16 : 7);
+      const points = Math.round(base * Math.log2(1 + count));
+      const part = dimensions[dimension(category)];
+      part.deductions.push({ category, count, points });
+      part.score = Math.max(0, part.score - points);
+    }
+    const weighted = Math.round(Object.values(dimensions).reduce((sum, d) => sum + d.weight * d.score, 0) / 100);
+    const cap = a.zIndex.blockedInteractive.some(b => b.blockedSubmit)
+      ? { limit: 59, reason: "A form's only visible submit control is blocked." } : null;
+    return { version: 2, score: Math.min(weighted, cap?.limit ?? 100), weighted, cap, dimensions };
   }
 
   // ─── Run ──────────────────────────────────────────────────
@@ -3255,9 +3652,14 @@
   }
 
   const unverifiedContrast = [];
+  const contrastCoverage = { maskedElements: 0, pairedElements: 0, fallbackElements: 0 };
   const analyses = {
+    frequencies: measureFrequencies(contentElements),
+    visualHierarchy: analyzeVisualHierarchy(contentElements),
+    interactionClarity: analyzeInteractionClarity(contentElements),
+    responsive: analyzeResponsiveLayout(contentElements),
     spacing: analyzeSpacing(elements),
-    contrast: analyzeContrast(elements, unverifiedContrast),
+    contrast: analyzeContrast(elements, unverifiedContrast, contrastCoverage),
     unverifiedContrast,
     tapTargets: analyzeTapTargets(elements),
     alignment: analyzeSiblingAlignment(elements),
@@ -3303,14 +3705,16 @@
   }
 
   const findings = generateFindings(peers, elements, analyses, elementToComponent);
-  const score = computeScore(findings);
+  const scoring = computeScore(findings, analyses);
 
   const result = {
     url: location.href,
     title: document.title,
     timestamp: new Date().toISOString(),
-    score,
+    score: scoring.score,
+    scoring,
     contrastMethod: "dom-composited",
+    contrastCoverage: { ...contrastCoverage, unverifiedElements: unverifiedContrast.length },
     totalElementsAnalyzed: elements.length,
     findings,
     consistency,
@@ -3346,7 +3750,23 @@
   // low-contrast foreground gradients cannot disappear from the sample set.
 
   if (typeof window !== 'undefined') {
+    window.uxlyAddLayoutFindings = function(issues) {
+      const report = window.uxlyResult;
+      report.analyses.responsive.issues.push(...issues);
+      report.findings.push(...issues);
+      for (const issue of issues) report.summary.findingCounts[issue.severity]++;
+      const order = { error: 0, warn: 1, info: 2 };
+      report.findings.sort((a, b) => order[a.severity] - order[b.severity]);
+      report.scoring = computeScore(report.findings, report.analyses);
+      report.score = report.scoring.score;
+    };
+
     const _savedTextStyles = new Map();
+    // Track the original glyph content across all four captures. A ticking
+    // counter can otherwise sample the background where a digit used to be.
+    const originalText = new Map(elements.filter(item => hasDirectText(item.el))
+      .map(item => [item.el, directTextSnapshot(item.el)]));
+    const changedText = new Set();
     const capturedTextProperties = [
       "color", "text-shadow", "-webkit-text-fill-color", "text-decoration-color",
       "background-image", "background-color",
@@ -3376,6 +3796,7 @@
       const forcedColor = mode === "clean" ? "transparent" :
         mode === "black" ? "rgb(0, 0, 0)" : "rgb(255, 255, 255)";
       for (const [el, saved] of _savedTextStyles) {
+        if (directTextSnapshot(el) !== originalText.get(el)) changedText.add(el);
         el.style.setProperty("color", forcedColor, "important");
         el.style.setProperty("text-shadow", "none", "important");
         el.style.setProperty("-webkit-text-fill-color", forcedColor, "important");
@@ -3531,10 +3952,23 @@
 
         const inViewport = item.rect.bottom > 0 && item.rect.top < vh &&
           item.rect.right > 0 && item.rect.left < vw;
+        if (!item.el.isConnected || changedText.has(item.el) || directTextSnapshot(item.el) !== originalText.get(item.el)) {
+          unverifiedContrast.push(item.selector);
+          continue;
+        }
         let pair = inViewport ? sampleRenderedPair(item.el) : null;
         let fg, bg, source;
         if (pair) {
           ({ fg, bg } = pair);
+          // On changing backgrounds, the strongest mask pixel may not be
+          // text at all. Preserve same-color text when its CSS agrees.
+          if (hasGlyphMask && colorDistance(fg, bg) < 6) {
+            const expected = getEffectiveTextColor(item.el, bg);
+            if (expected && colorDistance(expected, fg) > 60 && getComputedStyle(item.el).backgroundClip !== "text") {
+              unverifiedContrast.push(item.selector);
+              continue;
+            }
+          }
           source = hasGlyphMask ? "masked-pixel" : "paired-pixel";
           pairedElements++;
           if (hasGlyphMask) maskedElements++;
@@ -3550,9 +3984,7 @@
         }
 
         const ratio = contrastRatio(relativeLuminance(fg), relativeLuminance(bg));
-        const fontSize = parseFloat(item.styles.fontSize);
-        const fontWeight = parseInt(item.styles.fontWeight) || 400;
-        const isLarge = fontSize >= 18 || (fontSize >= 14 && fontWeight >= 700);
+        const isLarge = isLargeText(item.styles);
         const required = isLarge ? 3 : 4.5;
 
         if (ratio < required) {
@@ -3616,16 +4048,19 @@
       const findingCounts = { error: 0, warn: 0, info: 0 };
       for (const f of refinedFindings) findingCounts[f.severity]++;
 
+      const refinedAnalyses = { ...result.analyses, contrast: newContrast, unverifiedContrast };
+      const scoring = computeScore(refinedFindings, refinedAnalyses);
       const refined = {
         ...result,
         findings: refinedFindings,
         summary: { ...result.summary, findingCounts },
-        analyses: { ...result.analyses, contrast: newContrast, unverifiedContrast },
+        analyses: refinedAnalyses,
         contrastMethod: normal ?
           (hasGlyphMask ? "masked-pixel-visible-viewport" : "paired-pixel-visible-viewport") :
           "background-pixel-visible-viewport",
-        contrastCoverage: { maskedElements, pairedElements, fallbackElements },
-        score: computeScore(refinedFindings),
+        contrastCoverage: { maskedElements, pairedElements, fallbackElements, unverifiedElements: unverifiedContrast.length },
+        score: scoring.score,
+        scoring,
       };
 
       window.uxlyResult = refined;
