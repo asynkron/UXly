@@ -5,11 +5,34 @@ import { commerceCases } from "./commerce-cases.mjs";
 import { hierarchyCases } from "./hierarchy-cases.mjs";
 import { interactionCases } from "./interaction-cases.mjs";
 import { responsiveCases } from "./responsive-cases.mjs";
+import { visualRegionCases } from "./visual-region-cases.mjs";
+import { visualControlCases } from "./visual-control-cases.mjs";
+import { visualSearchCases } from "./visual-search-cases.mjs";
+import { visualHeaderCases } from "./visual-header-cases.mjs";
+import { tableToolbarCases } from "./table-toolbar-cases.mjs";
+import { segmentedCases } from "./segmented-cases.mjs";
+import { clampCases } from "./clamp-cases.mjs";
+import { tableSpacingCases } from "./table-spacing-cases.mjs";
+import { frameworkCases } from "./framework-cases.mjs";
+import { checkPageModel } from "./check-page-model.mjs";
+import { pageModelCases } from "./page-model-cases.mjs";
+import { structureCases } from "./structure-cases.mjs";
 import { scoringCases } from "./scoring-cases.mjs";
 
 // Small, offline reproductions of layouts from the live-site review. Keep
 // controls with real defects alongside the clean cases so silence cannot pass.
 const fixtures = [
+  ...pageModelCases,
+  ...tableToolbarCases,
+  ...segmentedCases,
+  ...clampCases,
+  ...tableSpacingCases,
+  ...frameworkCases,
+  ...visualControlCases,
+  ...visualSearchCases,
+  ...visualHeaderCases,
+  ...visualRegionCases,
+  ...structureCases,
   ...scoringCases,
   ...hierarchyCases,
   ...interactionCases,
@@ -181,13 +204,31 @@ const fixtures = [
   },
 ];
 
+// Compare what the screen communicates. Source IDs, selectors, implementation
+// details and confidence may differ for identical visual arrangements.
+function visualTree({ nodes, rootId, relations }) {
+  const index = new Map(nodes.map(node => [node.id, node]));
+  const paths = new Map();
+  function visit(id, path) {
+    paths.set(id, path);
+    const { visualType, name, purpose, rect, childIds } = index.get(id);
+    return { visualType, name, purpose, rect, children: childIds.map((child, i) => visit(child, path + "/" + i)) };
+  }
+  const tree = visit(rootId, "");
+  const links = relations.map(r => [paths.get(r.from), r.type, paths.get(r.to)]).sort();
+  return { tree, links };
+}
+
 export async function testCalibration(cdp, sessionId) {
   await cdp.send("Page.navigate", { url: "about:blank" }, sessionId);
   const { frameTree } = await cdp.send("Page.getFrameTree", {}, sessionId);
   const standard = { width: 1000, height: 800, mobile: false };
   let current = standard;
-  for (const { name, html, screenshots = false, expected = [], verify, viewport = standard } of fixtures) {
+  const views = new Map();
+  for (const { name, html, screenshots = false, sameView, expected = [], verify, viewport = standard } of fixtures) {
     if (viewport !== current) {
+      // Replacing markup alone can retain a previous page's mobile scale.
+      await cdp.send("Page.navigate", { url: "about:blank" }, sessionId);
       await cdp.send("Emulation.setDeviceMetricsOverride", { deviceScaleFactor: 1, ...viewport }, sessionId);
       current = viewport;
     }
@@ -196,7 +237,21 @@ export async function testCalibration(cdp, sessionId) {
       html: `<!doctype html><style>body{margin:40px;background:white;color:#111;font:16px/1.5 Arial}</style>${html}`,
     }, sessionId);
     await settleDocument(cdp, sessionId, 0);
-    const report = await analyzePage(cdp, sessionId, { screenshots });
+    let capture;
+    const report = await analyzePage(cdp, sessionId, {
+      screenshots: screenshots || !!sameView,
+      onScreenshot: png => { capture = png; },
+    });
+    assert.deepEqual(checkPageModel(report), [], name);
+    if (sameView) {
+      const current = visualTree(report.pageModel);
+      const reference = views.get(sameView);
+      assert.ok(capture);
+      if (reference) {
+        assert.ok(capture === reference.capture, sameView + " should render identical pixels");
+        assert.deepEqual(current, reference.tree, sameView + " should yield identical visual structure");
+      } else views.set(sameView, { capture, tree: current });
+    }
     const problems = report.findings.filter(f => f.severity !== "info");
     assert.deepEqual(problems.map(f => f.category), expected, `${name}: ${JSON.stringify(problems)}`);
     verify?.(report);

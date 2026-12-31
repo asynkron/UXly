@@ -27,12 +27,13 @@
   }
 
   let _uxlyIdCounter = 0;
-  const _uxlyAssignedElements = [];
+  const _uxlyAssignedElements = new Map();
   function getSelector(el) {
-    // Stamp element with a unique ID for reliable lookup
-    if (!el.hasAttribute("data-uxly-id")) {
-      el.setAttribute("data-uxly-id", String(++_uxlyIdCounter));
-      _uxlyAssignedElements.push(el);
+    // Keep identity stable when a live page replaces or drops attributes.
+    if (!_uxlyAssignedElements.has(el)) {
+      const id = String(++_uxlyIdCounter);
+      _uxlyAssignedElements.set(el, id);
+      el.setAttribute("data-uxly-id", id);
     }
     // Build a human-readable label (for display only)
     let label = el.tagName.toLowerCase();
@@ -44,7 +45,7 @@
   }
 
   function getUxlyId(el) {
-    return el.getAttribute("data-uxly-id") || "";
+    return _uxlyAssignedElements.get(el) || "";
   }
 
   function roundRect(r) {
@@ -319,6 +320,7 @@
           marginRight: cs.marginRight,
           marginBottom: cs.marginBottom,
           marginLeft: cs.marginLeft,
+          borderBottomWidth: cs.borderBottomWidth,
           borderTopWidth: cs.borderTopWidth,
           borderTopColor: cs.borderTopColor,
           borderTopStyle: cs.borderTopStyle,
@@ -405,30 +407,17 @@
 
   // Classify link sub-type by context
   function classifyLinkContext(item) {
-    const ancestor = item.el.closest("nav, header, footer, [role=navigation], [role=banner], [role=contentinfo]");
-    if (ancestor) {
-      const tag = ancestor.tagName.toLowerCase();
-      const role = ancestor.getAttribute("role");
-      if (tag === "nav" || role === "navigation") return "nav-link";
-      if (tag === "footer" || role === "contentinfo") return "footer-link";
-      if (tag === "header" || role === "banner") return "header-link";
-    }
-    return "body-link";
+    const context = page.context(item.el, ["navigation", "pagination", "header", "footer"]);
+    if (context === "navigation" || context === "pagination") return "nav-link";
+    return (context || "body") + "-link";
   }
 
   // Classify heading sub-type by landmark context
   function classifyHeadingContext(item) {
     const tag = item.tag; // h1, h2, etc.
-    const landmark = item.el.closest("nav, aside, header, footer, [role=navigation], [role=complementary], [role=banner], [role=contentinfo]");
-    if (landmark) {
-      const lt = landmark.tagName.toLowerCase();
-      const lr = landmark.getAttribute("role");
-      if (lt === "nav" || lr === "navigation") return `nav-${tag}`;
-      if (lt === "aside" || lr === "complementary") return `sidebar-${tag}`;
-      if (lt === "header" || lr === "banner") return `header-${tag}`;
-      if (lt === "footer" || lr === "contentinfo") return `footer-${tag}`;
-    }
-    return tag;
+    const context = page.context(item.el, ["navigation", "sidebar", "header", "footer"]);
+    if (!context) return tag;
+    return (context === "navigation" ? "nav" : context) + "-" + tag;
   }
 
   // Figures often use adjacent spans for a qualifier, value and caption.
@@ -450,7 +439,24 @@
       : rect[start] >= rects[i - 1][end]))) return false;
     const leading = property === "paddingLeft" || property === "paddingTop";
     const edge = leading !== reversed ? 0 : values.length - 1;
-    return values[edge] === 0 && values.every((value, i) => i === edge || value === values[1]);
+    if (values[edge] === 0 && values.every((value, i) => i === edge || value === values[1])) return true;
+
+    // A row selector can sit after a drag handle. Its inner gutter often
+    // belongs to the next cell. Require the same checkbox-only slot in three
+    // body rows, even when comparing a subset of cells in the heading.
+    const flush = values.indexOf(0);
+    if (!horizontal || flush < 0 || !nodes[flush].matches("td, th")) return false;
+    const cell = nodes[flush], row = cell.parentElement;
+    const inset = values[flush === 0 ? 1 : 0];
+    if (!inset || !nodes.every((node, i) => node.parentElement === row && (i === flush || values[i] === inset))) return false;
+    const body = row.parentElement.localName === "thead" ? row.closest("table")?.tBodies[0] : row.parentElement;
+    if (body?.localName !== "tbody" || body.rows.length < 3) return false;
+    function selectorCell(candidate) {
+      if (candidate?.colSpan !== 1 || candidate.rowSpan !== 1 || candidate.textContent.trim()) return false;
+      const box = candidate.querySelector('input[type="checkbox"], [role="checkbox"]');
+      return box && box.closest("td, th") === candidate && isVisible(box) && getComputedStyle(candidate)[property] === "0px";
+    }
+    return selectorCell(cell) && [0, 1, 2].every(i => selectorCell(body.rows[i].cells[cell.cellIndex]));
   }
 
   // Keep the page-wide inventory for consumers. Only assert consistency among
@@ -590,18 +596,6 @@
     }
   }
 
-  function hasContinuousBorder(el) {
-    const cs = getComputedStyle(el);
-    const bw = parseFloat(cs.borderTopWidth) + parseFloat(cs.borderRightWidth) +
-               parseFloat(cs.borderBottomWidth) + parseFloat(cs.borderLeftWidth);
-    if (bw > 0 && cs.borderTopStyle !== "none") return true;
-    const bg = cs.backgroundColor;
-    if (bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") return true;
-    if (cs.boxShadow && cs.boxShadow !== "none") return true;
-    if (parseFloat(cs.outlineWidth) > 0 && cs.outlineStyle !== "none") return true;
-    return false;
-  }
-
   function isAncestor(a, b) {
     let node = b.parentElement;
     while (node) {
@@ -618,194 +612,1474 @@
 
   function rectArea(r) { return r.width * r.height; }
 
-  function detectVisualUnits(elements) {
-    const LANDMARK_TAGS = new Set(["header", "footer", "nav", "aside", "main", "section", "article"]);
-    const LANDMARK_ROLES = new Set(["banner", "main", "contentinfo", "navigation", "complementary", "region", "dialog", "alertdialog", "toolbar", "menu", "menubar", "tablist", "tabpanel", "form"]);
-
-    // Step 1: Identify component boundaries — elements that define a visual unit
-    // Each becomes its own component (no union-find merging)
-    const allUnits = [];
-
-    for (const item of elements) {
-      const hasBorder = hasContinuousBorder(item.el);
-      const role = item.el.getAttribute("role");
-      const isLandmark = LANDMARK_TAGS.has(item.tag) || (role && LANDMARK_ROLES.has(role));
-      const hasBg = !isTransparent(item.styles.backgroundColor);
-
-      // A component boundary needs a visual or semantic boundary
-      const isComponent = isLandmark || (hasBorder && item.rect.width >= 40 && item.rect.height >= 30);
-      // Also include elements with background that contain other elements (cards, panels)
-      const isContainer = hasBg && !hasBorder && item.el.children.length >= 2 &&
-                          item.rect.width >= 60 && item.rect.height >= 40;
-
-      if (!isComponent && !isContainer) continue;
-
-      // Count elements inside this component
-      const members = elements.filter((m) => item.el === m.el || item.el.contains(m.el));
-
-      allUnits.push({
-        type: classifyComponent(members, item.rect),
-        rect: item.rect,
-        memberCount: members.length,
-        selector: item.selector,
-        uxlyId: getUxlyId(item.el),
-        members: members.slice(0, 20).map((m) => ({ tag: m.tag, selector: m.selector, rect: m.rect })),
-        outerElement: item.el,
-        children: [],
-        parent: null,
-      });
-    }
-
-    if (allUnits.length === 0) return [];
-
-    // Step 2: Build containment tree — sort by area ascending (smallest first)
-    allUnits.sort((a, b) => rectArea(a.rect) - rectArea(b.rect));
-
-    for (let i = 0; i < allUnits.length; i++) {
-      // Find the smallest larger unit that contains this one in the DOM
-      for (let j = i + 1; j < allUnits.length; j++) {
-        if (rectContains(allUnits[j].rect, allUnits[i].rect) &&
-            allUnits[j].outerElement.contains(allUnits[i].outerElement)) {
-          allUnits[i].parent = allUnits[j];
-          allUnits[j].children.push(allUnits[i]);
-          break; // First match is smallest (sorted by area)
-        }
-      }
-    }
-
-    // Step 3: Compute own member counts (exclude members claimed by children)
-    for (const unit of allUnits) {
-      const childMemberTotal = unit.children.reduce((sum, c) => sum + c.memberCount, 0);
-      unit.ownMemberCount = Math.max(0, unit.memberCount - childMemberTotal);
-    }
-
-    // Step 4: Return only root-level units, sorted by position
-    return allUnits
-      .filter((u) => !u.parent)
-      .sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
-  }
-
   // ─── Component Classification ─────────────────────────────
 
-  function classifyComponent(members, groupRect) {
-    const tags = new Set(members.map((m) => m.tag));
-    const roles = new Set(members.map((m) => m.el.getAttribute("role")).filter(Boolean));
-    const types = new Set(members.filter((m) => m.el.type).map((m) => m.el.type));
+  const componentRoles = new Map(Object.entries({
+    main: "main-content", banner: "header", contentinfo: "footer", complementary: "section",
+    region: "section", navigation: "navigation", dialog: "dialog", alertdialog: "dialog",
+    menu: "menu", menubar: "menu", menuitem: "menu-item", toolbar: "toolbar", tablist: "tab-bar",
+    tab: "tab", tabpanel: "tab-panel", form: "form", search: "search", heading: "heading",
+    article: "article", list: "list", table: "table", grid: "data-grid", treegrid: "data-grid",
+    textbox: "text-input", searchbox: "search-input", combobox: "dropdown", listbox: "dropdown",
+    switch: "toggle", checkbox: "checkbox", radio: "radio", radiogroup: "radio-group",
+    spinbutton: "number-input", slider: "slider", button: "button", link: "link", progressbar: "progress-bar", img: "media",
+    alert: "alert", status: "status", tree: "tree", group: "group", separator: "separator",
+  }));
+  const componentTags = new Map(Object.entries({
+    header: "header", footer: "footer", aside: "section", nav: "navigation", main: "main-content",
+    section: "section", article: "article", form: "form", search: "search", dialog: "dialog",
+    table: "table", ul: "list", ol: "list", button: "button", label: "label", select: "dropdown",
+    textarea: "text-input", progress: "progress-bar", fieldset: "group", legend: "heading",
+    details: "disclosure", summary: "disclosure-button", img: "media", video: "media",
+  }));
+  const inputTypes = new Map(Object.entries({
+    button: "button", submit: "button", reset: "button", image: "button", range: "slider",
+    checkbox: "checkbox", radio: "radio", search: "search-input", file: "file-input",
+    date: "date-input", number: "number-input", color: "color-input",
+  }));
+  const regionTypes = new Set(["sidebar", "main-content", "header", "footer", "section", "article",
+    "navigation", "panel", "card", "dialog", "form", "tab-panel", "panel-header", "group"]);
+  const editable = 'input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=textbox], [role=searchbox]';
 
-    const isLargeGroup = groupRect && (groupRect.width > 500 || groupRect.height > 500 || members.length > 10);
+  function componentText(el) {
+    // Read visible labels only. A wrapping label can contain a field, including
+    // a textarea whose initial value would also be exposed by textContent.
+    if (!el || IGNORED_TAGS.has(el.tagName) || el.closest(editable + ',[inert],[aria-hidden=true]')) return "";
+    if (!el.querySelector(editable + ',[inert],[aria-hidden=true]')) return el.innerText || "";
+    return Array.from(el.childNodes, node => node.nodeType === Node.TEXT_NODE ? node.data :
+      node.nodeType === Node.ELEMENT_NODE && isVisible(node) ? componentText(node) : "").join(" ");
+  }
 
-    // Landmark/container types take priority when the group is large
-    if (roles.has("navigation") || tags.has("nav")) return "navigation";
-    if (roles.has("dialog") || roles.has("alertdialog")) return "dialog";
-    if (roles.has("toolbar")) return "toolbar";
-    if (roles.has("menu") || roles.has("menubar")) return "menu";
-    if (roles.has("tablist")) return "tab-bar";
-    if (tags.has("table") || roles.has("grid") || roles.has("table")) return "table";
+  function panelSurface(item, type) {
+    // Find elements that look like panels/cards: have visible background or border,
+    // reasonable size, and are containers (not inline text)
+    const { el, tag, rect, styles: s } = item;
+    if (type && !["section", "article", "group", "tab-panel", "form"].includes(type)) return null;
+    // Skip inline text elements
+    if (!type && !["div", "figure", "li", "details"].includes(tag)) return null;
+    // Skip table elements — thead/th/td with backgrounds are standard table styling, not panels
+    if (el.closest("table") && !type && tag !== "div") return null;
+    if (rect.width < 40 || rect.height < 30) return null;
+    const border = parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== "none";
+    const shadow = s.boxShadow && s.boxShadow !== "none";
+    const background = !isTransparent(s.backgroundColor);
+    // Also include elements with background that contain other elements (cards, panels)
+    // Skip image/media placeholder elements — they have background color but no text content
+    // These are common in product cards, hero sections, etc.
+    if (!border && !shadow && !(background && (el.childElementCount || hasDirectText(el)))) return null;
+    return { border, shadow, background };
+  }
 
-    // For large groups, use spatial/semantic heuristics instead of generic "container"
-    if (isLargeGroup) {
-      if (tags.has("ul") || tags.has("ol")) return "list";
+  function classifyComponent(item, parent, referenced, items) {
+    const { el, tag, rect, styles } = item;
+    const role = el.getAttribute("role")?.trim().split(/\s+/)[0];
+    const hint = [el.className, el.id, el.getAttribute("data-variant")].join(" ")
+      .replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().replace(/[^a-z0-9]+/g, " ");
+    const evidence = [];
+    let confidence = "high";
+    // These are candidate roles. The rendered layout decides region boundaries.
+    let type = componentRoles.get(role);
+    if (type) evidence.push("role=" + role);
+    else if (role !== "presentation" && role !== "none") {
+      type = componentTags.get(tag);
+      if (tag === "input") type = inputTypes.get(el.type) || "text-input";
+      if (tag === "a" && el.hasAttribute("href")) type = "link";
+      if (/^h[1-6]$/.test(tag)) type = "heading";
+      if (el.hasAttribute("contenteditable") && el.isContentEditable) type = "text-input";
+      if (type) evidence.push(tag === "input" ? "input[type=" + el.type + "]" : "<" + tag + ">");
+    }
 
-      // Check semantic tags — but only if the semantic element is the dominant member
-      // (covers >60% of the group's area), not just a small child
-      const groupArea = groupRect.width * groupRect.height;
-      const semanticChecks = [
-        [["header"], ["banner"], "header"],
-        [["footer"], ["contentinfo"], "footer"],
-        [["aside"], ["complementary"], "sidebar"],
-        [["main"], ["main"], "main-content"],
-        [["form"], [], "form"],
-        [["article"], [], "article"],
-        [["section"], ["region"], "section"],
-      ];
-      for (const [semTags, semRoles, label] of semanticChecks) {
-        const match = members.find((m) =>
-          semTags.includes(m.tag) || (semRoles.length && semRoles.includes(m.el.getAttribute("role")))
-        );
-        if (match) {
-          const memberArea = match.rect.width * match.rect.height;
-          if (memberArea > groupArea * 0.6) return label;
-        }
-      }
-
-      // Spatial heuristics based on position and aspect ratio
-      return classifyByLayout(groupRect, members);
+    const named = el.getAttribute("aria-label") || "";
+    const children = !type && el.childElementCount ?
+      Array.from(el.children, child => items.get(child)).filter(Boolean) : [];
+    const inPanel = ["section", "article", "card", "panel", "dialog", "tab-panel"].includes(parent.type);
+    if ((tag === "aside" || role === "complementary") && rect.width >= innerWidth * 0.8 &&
+        rect.top < 12 && rect.height < innerHeight * 0.25) {
+      type = "top-bar";
+      confidence = "medium";
+      evidence.push("wide strip across the top");
+    }
+    if (type === "header" && inPanel && !role) {
+      type = "panel-header";
+      evidence.push("header within " + parent.type);
+    }
+    if ((type === "navigation" || !type) &&
+        (/\b(pagination|pager)\b/.test(hint) || /\b(pagination|paginering|sidnavigering)\b/i.test(named)) &&
+        (type === "navigation" || children.some(child => child.el.matches("a[href], button")))) {
+      type = "pagination";
+      confidence = "medium";
+      evidence.push("pagination label or class");
     }
 
     // Small/focused groups — classify by content
-    if (tags.has("input") || tags.has("textarea") || roles.has("textbox")) {
-      if (members.some((m) => m.tag === "button" || m.el.getAttribute("role") === "button")) return "input-group";
-      if (types.has("checkbox")) return "checkbox";
-      if (types.has("radio")) return "radio";
-      if (types.has("range")) return "slider";
-      if (types.has("search")) return "search-input";
-      return "text-input";
+    // Restrict inference to immediate children so a wrapper containing an
+    // entire app cannot inherit the role of one of its descendants.
+    if (!type && tag === "div" && children.length) {
+      const row = rect.height <= 112 && rect.width >= 2 * rect.height;
+      const namedTools = /\b(toolbar|actionbar|action bar)\b/.test(hint);
+      if ((row || namedTools) && children.length <= 40) {
+        const actions = children.filter(child => child.el.matches("button, [role=button], input, select, [role=combobox]"));
+        if (actions.length >= 1 && namedTools) {
+          type = "toolbar";
+          evidence.push("toolbar class and controls");
+        } else if (actions.length >= 2 && actions.length === children.length && /flex|grid/.test(styles.display) &&
+                   Math.max(...actions.map(a => a.rect.top)) < Math.min(...actions.map(a => a.rect.bottom))) {
+          const fields = actions.filter(child => child.el.matches("input, select, [role=combobox]"));
+          type = !fields.length ? "button-group" :
+            fields.length === actions.length || actions.length === 2 ? "input-group" : "toolbar";
+          evidence.push("row of controls");
+        }
+      }
+      if (type) confidence = "medium";
     }
-    if (tags.has("select") || roles.has("listbox") || roles.has("combobox")) return "dropdown";
-    if (roles.has("progressbar")) return "progress-bar";
-    if (roles.has("switch") || roles.has("toggle")) return "toggle";
-    if (tags.has("button") || roles.has("button")) return members.length > 2 ? "button-group" : "button";
-    if (tags.has("a")) return members.length >= 3 ? "link-list" : "link";
-    if (tags.has("img") || tags.has("picture") || tags.has("video")) {
-      if (members.some((m) => ["p", "span", "h1", "h2", "h3"].includes(m.tag))) return "card";
-      return "media";
+
+    // A component boundary needs a visual or semantic boundary
+    const surface = panelSurface(item, type);
+    // A compact inline editor can post a single cell independently. Keep
+    // the field itself and any explicitly referenced form, without drawing
+    // a separate form around each editable value in a table.
+    if (type === "form" && !surface && !referenced && !named && !el.hasAttribute("aria-labelledby") &&
+        rect.height <= 64 && el.closest("td, th, [role=cell], [role=gridcell]")) {
+      const parts = Array.from(el.querySelectorAll(editable + ",label,button,[role=button]"))
+        .map(part => items.get(part)).filter(Boolean);
+      const field = parts.length === 1 && parts[0].el.matches(editable) && parts[0];
+      if (field && rect.width - field.rect.width <= 16 && rect.height - field.rect.height <= 12 &&
+          rectContains(rect, field.rect)) return null;
     }
-    if (tags.has("ul") || tags.has("ol")) return "list";
-    if (members.length >= 3) return classifyByLayout(groupRect, members);
-    if (members.length === 1 && hasContinuousBorder(members[0].el)) return "panel";
-    return classifyByLayout(groupRect, members);
+    let visualType = type;
+    if (surface) {
+      evidence.push(...Object.keys(surface).filter(key => surface[key]));
+      const illustrated = tag === "article" && Array.from(el.querySelectorAll("img")).some(img => items.has(img));
+      // Component libraries use the same wrapper for tables, plots and
+      // cards. Repetition and content determine which panels read as cards.
+      visualType = illustrated ? "card" : "panel";
+    }
+    if (!type && ["div", "figure", "li"].includes(tag)) {
+      // For large groups, use spatial/semantic heuristics instead of generic "container"
+      // Check semantic tags — but only if the semantic element is the dominant member
+      // (covers >60% of the group's area), not just a small child
+      // An unmarked layout wrapper around a landmark should stay transparent.
+      const only = children.length === 1 && children[0];
+      if (only && !surface && !referenced && !/\b(sidebar|panel|card)\b/.test(hint) && (componentTags.has(only.tag) ||
+          componentRoles.has(only.el.getAttribute("role"))) &&
+          rectArea(only.rect) > rectArea(rect) * 0.6) return null;
+      // Spatial heuristics based on position and aspect ratio
+      const layout = classifyByLayout(rect, children);
+      if (!surface && el.matches(".panel, .card") && children.length >= 2 &&
+          children.some(child => child.el.matches("header, h1, h2, h3, h4, h5, h6, [role=heading]"))) {
+        type = visualType = el.classList.contains("card") ? "card" : "panel";
+        confidence = "medium";
+        evidence.push(type + " class and heading");
+      } else if (surface && (visualType === "card" || /\bpanel\b/.test(hint))) {
+        type = visualType;
+        confidence = "medium";
+        evidence.push(type + " styling");
+      } else if (layout && (surface || children.length >= 2 || (children.length && /\b(content|main)\b/.test(hint))) &&
+                 parent.type === "page") {
+        type = layout;
+        visualType = type;
+        confidence = "low";
+        evidence.push("viewport position and proportions");
+      } else if (surface) {
+        type = visualType;
+        confidence = "medium";
+      }
+    }
+    if (!type && referenced) {
+      type = referenced;
+      evidence.push("referenced by another element");
+    }
+    if (!type) return null;
+
+    let purpose = type;
+    if (type === "button" && /\b(user|account|profile) menu\b/.test(hint) &&
+        ["true", "menu"].includes(el.getAttribute("aria-haspopup"))) {
+      purpose = "user-menu";
+      evidence.push("account menu trigger");
+    } else if (type === "button") {
+      const primary = /\bprimary\b/.test(hint) && !isTransparent(styles.backgroundColor) &&
+        !el.matches(":disabled") && !el.closest("[aria-disabled=true]");
+      purpose = primary ? "primary-action" : el.type === "submit" && el.form ? "submit" : "action";
+      if (primary) evidence.push("primary class or variant with fill");
+    } else if (type === "search-input" || type === "search") purpose = "search";
+    else if (["link", "media"].includes(type) && /\blogo\b/.test(hint)) {
+      purpose = "logo";
+      evidence.push("logo class or id");
+    } else if (type === "navigation" && parent.type === "header") purpose = "global-navigation";
+    else if (type === "link" || type === "navigation") purpose = "navigation";
+    else if (/input$/.test(type)) purpose = "entry";
+    else if (["dropdown", "radio", "checkbox", "toggle", "slider"].includes(type)) purpose = "selection";
+    else if (type === "heading") purpose = "title";
+    else if (type === "toolbar" || type === "button-group") purpose = "actions";
+    else if (type === "form") purpose = "data-entry";
+    else if (type === "table" || type === "data-grid") purpose = "data";
+    return { type, visualType: visualType || type, purpose, confidence, evidence,
+      ...(surface && ["panel", "card"].includes(visualType) ? { surface } : {}) };
   }
 
-  function classifyByLayout(rect, members) {
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-
-    const widthRatio = rect.width / vw;
-    const heightRatio = rect.height / vh;
-    const aspectRatio = rect.width / Math.max(rect.height, 1);
-    const atTop = rect.top < 10;
-    const atBottom = rect.bottom > vh - 10;
-    const atLeft = rect.left < 10;
-    const atRight = rect.right > vw - 10;
+  function classifyByLayout(rect, children) {
+    const widthRatio = rect.width / innerWidth;
+    const atTop = Math.abs(rect.top) < 10;
+    const atBottom = Math.abs(rect.bottom - innerHeight) < 10;
     const spansFullWidth = widthRatio > 0.85;
-    const spansFullHeight = heightRatio > 0.7;
-
     // Top navbar / header bar: wide, short, pinned to top
     if (atTop && spansFullWidth && rect.height < 80) return "top-bar";
     if (atTop && spansFullWidth && rect.height < 200) return "header";
-
     // Footer: wide, short, pinned to bottom
     if (atBottom && spansFullWidth && rect.height < 200) return "footer";
-
-    // Sidebar: tall, narrow, anchored to left or right edge
-    if (spansFullHeight && rect.width < 350 && (atLeft || atRight)) return "sidebar";
-
-    // Main content area: large, not at edges, or the dominant center area
-    if (widthRatio > 0.5 && heightRatio > 0.5) {
-      // If it doesn't touch left edge, it's probably the main area next to a sidebar
-      if (!atLeft && rect.left > 100) return "main-content";
-      if (spansFullWidth) return "main-content";
-    }
-
     // Toolbar: wide, short, but not at very top (below header)
-    if (spansFullWidth && rect.height < 60 && rect.top > 40) return "toolbar";
-
+    if (spansFullWidth && rect.height < 60 && rect.top > 40 &&
+        children.some(child => child.el.matches("button, [role=button]"))) return "toolbar";
     // Card: medium-sized bordered element, clearly contained
-    if (widthRatio < 0.6 && heightRatio < 0.5 && members.length <= 15) {
-      const hasVisualBoundary = members.some((m) => {
-        const s = m.styles;
-        const hasBorder = s.borderTopWidth && parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== "none";
-        const hasBg = !isTransparent(s.backgroundColor);
-        const hasShadow = s.boxShadow && s.boxShadow !== "none";
-        return hasBorder || hasBg || hasShadow;
-      });
-      if (hasVisualBoundary) return "card";
+    // Panel: single-column vertical layout, reasonably tall
+    // These surfaces are classified separately from their semantic role.
+    return null;
+  }
+
+  function detectPaintedRails(source, width, height) {
+    const { pixels, canvas: { width: w, height: h } } = source;
+    const scale = w / width, inset = Math.max(1, Math.round(5 * scale));
+    const step = Math.max(1, Math.floor(h / 120));
+    function difference(i, j) {
+      return Math.max(Math.abs(pixels[i] - pixels[j]), Math.abs(pixels[i + 1] - pixels[j + 1]),
+        Math.abs(pixels[i + 2] - pixels[j + 2]));
     }
 
-    // Panel: single-column vertical layout, reasonably tall
-    if (aspectRatio < 0.8 && rect.height > 200) return "panel";
+    function scan(right) {
+      // Scan inward from either edge. A thin divider counts at its far edge,
+      // where the pixels settle back to a surface color.
+      const stride = right ? -4 : 4;
+      const origin = right ? 4 * (w - 1) : 0;
+      function boundary(x, y) {
+        const row = origin + y * w * 4;
+        const i = row + x * stride;
+        if (difference(i, i - stride) < 7 || difference(i, i + inset * stride) > 4) return false;
+        // The outer surface must extend to the viewport edge and through
+        // most of the strip. A card inset into a gutter is insufficient.
+        const outer = i - inset * stride;
+        if (difference(outer, row + inset * stride) > 4) return false;
+        let matches = 0;
+        for (let k = 1; k <= 3; k++) {
+          if (difference(outer, row + Math.round(x * k / 4) * stride) <= 4) matches++;
+        }
+        return matches >= 2;
+      }
 
-    return "container";
+      let best;
+      const end = Math.floor(Math.min(w * 0.39, 460 * scale));
+      for (let x = Math.ceil(48 * scale); x <= end; x++) {
+        let top = h, hits = 0, central = 0;
+        for (let y = h - 1; y >= 0; y -= step) {
+          if (!boundary(x, y)) {
+            if (top - y > (hits ? h * 0.055 : 2 * step)) break;
+            continue;
+          }
+          top = y;
+          hits++;
+          const i = origin + y * w * 4;
+          if (difference(i + x * stride, i + Math.floor(w * 0.46) * stride) <= 4) central++;
+        }
+        // Reject short or broken seams, and inset panels whose inner
+        // surface never continues into the middle of the viewport.
+        if (hits * step < h * 0.67 || hits * step < (h - top) * 0.86 || central < hits * 0.25) continue;
+        if (best && x - best.x > 2 * inset) return null;
+        if (!best || hits >= best.hits) best = { x, top, hits };
+      }
+      if (!best) return null;
+      let y = best.top;
+      while (y > 0 && boundary(best.x, y - 1)) y--;
+      const size = Math.round(best.x / scale), top = Math.round(y * height / h);
+      return { left: right ? width - size : 0, top, right: right ? width : size,
+        bottom: height, width: size, height: height - top };
+    }
+    const left = scan(false), right = scan(true);
+    // Matching, completely blank strips are also how a centered sheet
+    // paints its margins. Keep visible dividers or asymmetric surfaces.
+    if (left && right && Math.abs(left.width - right.width) <= 1 && left.top === right.top) {
+      const depth = Math.floor(Math.min(left.width, right.width) * scale);
+      for (let y = h - 1; y >= left.top * h / height; y -= step) {
+        const row = y * w * 4;
+        for (let x = depth - 1; x >= 0; x -= inset) {
+          if (difference(row, row + x * 4) > 4 || difference(row, row + (w - x - 1) * 4) > 4) return [left, right];
+        }
+      }
+      return [];
+    }
+    return [left, right].filter(Boolean);
+  }
+
+  // Sample the text-free capture on a bounded grid. Connected areas of
+  // similar color reveal panels painted by pseudo-elements or several layers.
+  function paintedPanels({ canvas, pixels }, width, height, normal) {
+    const step = Math.max(4, Math.ceil(Math.sqrt(width * height / 100000)));
+    const cols = Math.floor(width / step), rows = Math.floor(height / step);
+    const seen = new Uint8Array(cols * rows), queue = new Int32Array(seen.length);
+    const boxes = [];
+    function offset(i) {
+      const x = Math.floor((i % cols + 0.5) * step * canvas.width / width);
+      const y = Math.floor((Math.floor(i / cols) + 0.5) * step * canvas.height / height);
+      return (y * canvas.width + x) * 4;
+    }
+    for (let seed = 0; seed < seen.length; seed++) {
+      if (seen[seed]) continue;
+      const color = offset(seed);
+      let end = 0, left = width, top = height, right = 0, bottom = 0;
+      function add(i) {
+        if (seen[i]) return;
+        const p = offset(i);
+        for (let c = 0; c < 3; c++) if (Math.abs(pixels[color + c] - pixels[p + c]) > 4) return;
+        seen[i] = 1;
+        queue[end++] = i;
+      }
+      add(seed);
+      for (let j = 0; j < end; j++) {
+        const i = queue[j], x = i % cols, y = Math.floor(i / cols);
+        left = Math.min(left, x * step);
+        top = Math.min(top, y * step);
+        right = Math.max(right, (x + 1) * step);
+        bottom = Math.max(bottom, (y + 1) * step);
+        if (x > 0) add(i - 1);
+        if (x + 1 < cols) add(i + 1);
+        if (y > 0) add(i - cols);
+        if (y + 1 < rows) add(i + cols);
+      }
+      const w = right - left, h = bottom - top;
+      if (w < 120 || h < 76 || !left || !top || right >= width - step || bottom >= height - step) continue;
+      if (end * step * step < 0.72 * w * h) continue;
+      // A late consent popup can cover a different part of the screen
+      // between the two captures. Confirm the fill in the original view.
+      if (normal && normal.canvas.width === canvas.width && normal.canvas.height === canvas.height) {
+        let matched = 0, sampled = 0;
+        for (let j = 0; j < end; j += Math.ceil(end / 100)) {
+          const p = offset(queue[j]);
+          sampled++;
+          if (Math.abs(normal.pixels[p] - pixels[p]) <= 4 && Math.abs(normal.pixels[p+1] - pixels[p+1]) <= 4 &&
+              Math.abs(normal.pixels[p+2] - pixels[p+2]) <= 4) matched++;
+        }
+        if (matched < sampled * 0.6) continue;
+      }
+      boxes.push({ left, top, right, bottom, width: w, height: h });
+    }
+    return boxes;
+  }
+
+  // Look for a continuous vertical surface beside the content. The paint,
+  // the scrolling layer and the controls can all be unrelated elements.
+  function visualColumns(items, paintedRails) {
+    // On mobile an overflowing demo or table can inflate innerWidth to
+    // several screens. Only the current screen has a visible left/right edge.
+    const w = document.documentElement.clientWidth || innerWidth;
+    const h = document.documentElement.clientHeight || innerHeight;
+    const boxes = items.filter(({ styles, el, rect: r }) =>
+      styles && /^(block|grid|flex|flow-root)$/.test(styles.display) &&
+      !el.matches("button,input,textarea,select,a,img,video,canvas,iframe,pre,table,[role=button]") &&
+      r.right > 0 && r.left < w && r.bottom > 0 && r.width >= 44 && r.height >= 20);
+    // Buttons on a bottom sheet should not turn a photograph behind it
+    // into a column of controls. Keep the sheet's own grouping intact.
+    const sheets = boxes.filter(({ el, styles, rect: r }) => styles.position === "fixed" &&
+      r.width >= w * 0.8 && r.top > h * 0.2 && r.bottom >= h - 4 &&
+      // A fixed footer behind the article should not hide the visible text.
+      [0.25, 0.5, 0.75].some(x => el.contains(document.elementFromPoint(x * w, (r.top + h) / 2))));
+    const foreground = items.filter(i => (i.isInteractive || i.el.matches('nav,h1,h2,h3,[role=navigation]') ||
+      (i.styles && hasDirectText(i.el))) && !sheets.some(s => rectContains(s.rect, i.rect)));
+    const mainBoxes = boxes.filter(i => i.el.matches('main,[role=main]'));
+    const tall = r => Math.min(r.bottom, h) - Math.max(r.top, 0) >= h * 0.6;
+    const atSide = r => r.width < Math.min(500, w * 0.42) && r.left >= -4 && r.right <= w + 4 &&
+      Math.min(r.left, w - r.right) < w * 0.22 && r.top < h && r.bottom > 0;
+    const sides = boxes.filter(i => atSide(i.rect) && !mainBoxes.includes(i) &&
+      (i.el.childElementCount || !isTransparent(i.styles.backgroundColor)));
+    const bands = [];
+    // Reassemble flush pieces first. A gap, a divider, rounded corners or a
+    // shadow separates cards even when they share the same fill.
+    for (const item of sides.sort((a, b) => a.rect.top - b.rect.top)) {
+      const { styles: s, rect } = item;
+      const fill = !isTransparent(s.backgroundColor) && s.boxShadow === "none" &&
+        !parseFloat(s.borderRadius) && s.backgroundColor;
+      const above = fill && !parseFloat(s.borderTopWidth) && bands.find(b =>
+        b.fill === fill && b.rect.bottom === rect.top && b.rect.left === rect.left &&
+        b.rect.right === rect.right && !parseFloat(b.parts.at(-1).styles.borderBottomWidth));
+      if (above) {
+        above.parts.push(item);
+        above.rect = mergeRects(above.rect, rect);
+      } else bands.push({ rect, fill, parts: [item] });
+    }
+
+    const regions = [];
+    const inColumn = (r, box) => r.left >= box.left - 2 && r.right <= box.right + 2 &&
+      r.bottom > box.top && r.top < box.bottom;
+    function propose(rect, parts, pixels) {
+      if (!atSide(rect) || rect.height <= rect.width) return;
+      // On a map, a docked search pane can end halfway down the canvas.
+      const docked = !tall(rect) && rect.height >= h * 0.45 && rect.top < h * 0.15 &&
+        Math.min(rect.left, w - rect.right) <= 2 && parts.some(i => !isTransparent(i.styles.backgroundColor)) &&
+        foreground.some(i => inColumn(i.rect, rect) && i.tag === "input" && i.rect.width > rect.width * 0.55 &&
+          i.rect.top >= rect.top && i.rect.top - rect.top < 48);
+      // Stacked controls can identify a tool or resource rail even when
+      // a masthead and bottom bar leave it less than 60% of the viewport.
+      const outline = parts.some(i => i.styles.position === "sticky") && rect.height >= h * 0.33;
+      if (!tall(rect) && !docked && !outline &&
+          (rect.height < h * 0.48 || Math.min(rect.left, w - rect.right) > w * 0.08)) return;
+      const left = rect.left < w - rect.right;
+      const beside = r => left ? r.left >= rect.right - 4 : r.right <= rect.left + 4;
+      const inside = foreground.filter(i => inColumn(i.rect, rect));
+      if (!inside.length || !foreground.some(i => beside(i.rect) && i.rect.left < w && i.rect.right > 0 &&
+          i.rect.bottom > rect.top && i.rect.top < rect.bottom)) return;
+      const rows = inside.filter(i => i.isInteractive && i.rect.top >= rect.top && i.rect.bottom <= rect.bottom &&
+        i.rect.width >= rect.width * 0.72 && i.rect.height <= 64);
+      const stacked = rows.length >= 4 && Math.max(...rows.map(i => i.rect.top)) -
+        Math.min(...rows.map(i => i.rect.top)) >= 120;
+      // A settings rail can have many small switches instead of wide links.
+      const fixed = parts.some(i => i.styles.position === "fixed" && !isTransparent(i.styles.backgroundColor));
+      const controls = inside.filter(i => i.isInteractive);
+      const settings = fixed && tall(rect) && Math.min(rect.left, w - rect.right) <= 24 &&
+        controls.length >= 4 && Math.max(...controls.map(i => i.rect.top)) -
+          Math.min(...controls.map(i => i.rect.top)) >= 120;
+      if (!tall(rect) && !docked && !stacked) return;
+      // An outline with one link and a large empty area below it does
+      // not occupy a whole column unless the surface itself is distinct.
+      if (rect.top > h * 0.1 && !pixels && !stacked && !docked && parts.every(i => isTransparent(i.styles.backgroundColor) &&
+          i.styles.boxShadow === "none" && !parseFloat(i.styles.borderTopWidth))) {
+        const content = inside.filter(i => i.isInteractive || hasDirectText(i.el));
+        if (content.length && content.filter(i => i.isInteractive).length < 2 &&
+            Math.max(...content.map(i => i.rect.bottom)) - Math.min(...content.map(i => i.rect.top)) < h * 0.15) return;
+      }
+      // A centered page can leave a wide gutter outside the visible navigation.
+      // The scrolling column and the paint up to the divider share one region.
+      const existing = regions.find(b =>
+        Math.min(b.rect.right, rect.right) - Math.max(b.rect.left, rect.left) >
+          Math.min(b.rect.width, rect.width) * 0.82);
+      if (existing) {
+        existing.parts.push(...parts);
+        return;
+      }
+      const aligned = boxes.some(i => i.rect.width >= 0.48 * w && tall(i.rect) && beside(i.rect) &&
+        (left ? i.rect.left - rect.right : rect.left - i.rect.right) < 48);
+      const navigation = inside.some(i => i.el.matches('nav,[role=navigation]'));
+      // Separate illustrated links in a gutter often belong to individual
+      // promo cards. A transparent alignment box alone is not a shared rail.
+      if (!pixels && !navigation && !stacked && !settings && !docked &&
+          parts.every(i => isTransparent(i.styles.backgroundColor) && i.styles.boxShadow === "none") &&
+          controls.every(i => i.tag === "a")) {
+        const pictures = items.filter(i => i.tag === "img" && inColumn(i.rect, rect) &&
+          i.rect.width >= rect.width * 0.7 && i.rect.height >= 64);
+        if (pictures.length >= 2 && Math.max(...pictures.map(i => i.rect.top)) -
+            Math.min(...pictures.map(i => i.rect.bottom)) >= 24) return;
+      }
+      if (!pixels && !aligned && !navigation && !docked && !stacked && !settings &&
+          !parts.some(i => i.el.matches('aside,[role=complementary]'))) return;
+      if (!pixels && !aligned && !navigation && inside.length < 2) return;
+      const evidence = [pixels ? "continuous vertical edge in rendered pixels" :
+        docked ? "docked side surface with a wide entry field at its top" :
+        settings ? "fixed surface with controls distributed vertically" :
+        stacked ? "vertical stack of wide controls beside content" : "tall side column with adjacent content"];
+      if (parts.length > 1) evidence.push("aligned surfaces with uninterrupted fill");
+      regions.push({ type: "sidebar", rect, parts: [...parts], evidence, confidence: pixels ? "high" : "medium" });
+    }
+    for (const rect of paintedRails) propose(rect, [], true);
+    // Scroll tracks often extend thousands of pixels outside their painted
+    // window. Prefer the visible frame and clip overlapping horizontal bars.
+    const bars = items.filter(i => i.rect.width >= 0.8 * w && i.rect.top <= 4 &&
+      i.rect.bottom > 0 && i.rect.height < h * 0.25 && i.el.matches('header,nav,[role=banner],[role=navigation]'));
+    const start = Math.max(0, ...bars.map(i => i.rect.bottom));
+    const excess = r => Math.max(0, -r.top) + Math.max(0, r.bottom - h);
+    bands.sort((a, b) => excess(a.rect) - excess(b.rect));
+    for (const band of bands) {
+      const { rect, parts } = band;
+      // App headers often start beside the rail. Only the part of a top
+      // bar spanning this column can shorten it.
+      const covering = bars.filter(i => i.rect.left <= rect.left + 4 && i.rect.right >= rect.right - 4);
+      const top = Math.max(0, rect.top, ...covering.map(i => i.rect.bottom)), bottom = Math.min(h, rect.bottom);
+      propose({ ...rect, top, bottom, height: bottom - top }, parts, false);
+    }
+
+    // Equal-width peer columns are a grid, even with alternating backgrounds.
+    if (regions.length === 2) {
+      const [a, b] = regions.map(region => region.rect).sort((a, b) => a.left - b.left);
+      const widths = [a.width, b.left - a.right, b.width];
+      if (Math.min(...widths) >= Math.max(...widths) * 0.85) regions.length = 0;
+    }
+
+    // Prefer a distinct central column to a viewport-sized application shell.
+    // The full page is not a second main region around the same content.
+    // A short overlay leaves the canvas visible underneath its lower edge.
+    const left = regions.find(b => tall(b.rect) && b.rect.left < w - b.rect.right)?.rect.right ?? 0;
+    const right = regions.find(b => tall(b.rect) && b.rect.left >= w - b.rect.right)?.rect.left ?? w;
+    const center = { left, right, top: start, bottom: h, width: right - left, height: h - start };
+    const centerBox = boxes.filter(i => {
+      const r = i.rect;
+      if (i.el.matches("nav,form,dialog") || !tall(r) || r.left < left - 6 || r.right > right + 6) return false;
+      // A centered reading column can be much narrower than the viewport.
+      const centered = r.width >= w * 0.5 && r.height >= h &&
+        Math.abs((r.left - left) - (right - r.right)) <= 12;
+      return (centered || r.width >= center.width * 0.85) &&
+        (i.el.childElementCount >= 2 || !isTransparent(i.styles.backgroundColor));
+    })
+      .sort((a, b) => rectArea(b.rect) - rectArea(a.rect))[0];
+    const main = mainBoxes.find(i => !mainBoxes.some(other => other !== i && rectContains(i.rect, other.rect) &&
+      rectArea(other.rect) < rectArea(i.rect) && other.rect.width >= i.rect.width * 0.65)) || centerBox;
+    if (main || (regions.length && center.width >= w * 0.4 && foreground.some(i => inColumn(i.rect, center)))) {
+      const rect = main?.rect || center;
+      const marked = mainBoxes.includes(main);
+      // A side column may be painted inside a much wider <main>.
+      const clip = (left > 0 || right < w) && rect.width >= w * 0.5 && rect.right > left && rect.left < right;
+      const x1 = clip ? Math.max(left, rect.left) : rect.left;
+      const x2 = clip ? Math.min(right, rect.right) : rect.right;
+      const parts = marked ? mainBoxes.filter(i => rectContains(i.rect, rect)) : main ? [main] : [];
+      if (x2 > x1) regions.push({ type: "main-content",
+        rect: { ...rect, left: x1, right: x2, width: x2 - x1 }, parts,
+        confidence: marked ? "high" : "low",
+        evidence: [marked ? "rendered main landmark" : "dominant content area", ...(clip ? ["space beside side column"] : [])] });
+    }
+    return regions;
+  }
+
+  function inferVisualControls(nodes, byId, itemById, merge, addGroup) {
+    const wrappers = new Set(["panel", "group", "container", "button-group"]);
+    const boundaries = new Set(["toolbar", "pagination", "tab-bar", "menu", "radio-group", "input-group"]);
+    const parentOf = node => byId.get(node.parentId);
+    const boxMatches = (a, b) => ["left", "right", "top", "bottom"].every(k => Math.abs(a[k] - b[k]) <= 10);
+
+    // Keep an enclosing hit-area wrapper with its control when forming a row.
+    function slot(member) {
+      let node = member;
+      while (wrappers.has(node.type) && node.childIds.length === 1) {
+        const child = byId.get(node.childIds[0]);
+        if (!boxMatches(member.rect, child.rect)) break;
+        node = child;
+      }
+      const { width, height, top } = node.rect;
+      if (!["link", "button"].includes(node.type) || height < 18 || height > 64 || width < 16 || width > 144) return;
+      const el = itemById.get(node.id).el;
+      const text = el.innerText?.trim() || "";
+      const number = /^[1-9]\d{0,5}$/.test(text) ? Number(text) : null;
+      const icon = el.querySelector("svg,img") || (!text && el.getAttribute("aria-label"));
+      return { member, node, el, number, icon, rect: node.rect, y: top + height / 2 };
+    }
+
+    function classify(row, inNav) {
+      const numbers = row.filter(c => c.number);
+      if (numbers.length >= 3 && numbers.length >= row.length - 2) {
+        const start = row.indexOf(numbers[0]);
+        const step = numbers[1].number - numbers[0].number;
+        const sequential = Math.abs(step) === 1 && start <= 1 && row.length - start - numbers.length <= 1 &&
+          numbers.every((c, i) => row[start + i] === c && c.number === numbers[0].number + step * i);
+        const current = numbers.some(c => c.el.closest('[aria-current="page"]'));
+        const arrows = row.some(c => !c.number && (c.el.matches('[rel~="prev"],[rel~="next"]') ||
+          /^(previous|prev|next|föregående|nästa|[‹›«»←→<>])$/i.test(c.node.name)));
+        const joined = row.every((c, i) => !i || c.rect.left - row[i - 1].rect.right <= 2);
+        if (sequential && (current || arrows || (inNav && joined && numbers.some(c => c.number === 1)))) {
+          return ["pagination", "compact row of consecutive page numbers"];
+        }
+      }
+      if (inNav || row.length < 5 || row.filter(c => c.icon).length < row.length - 1) return;
+      const size = row[0].rect.height;
+      if (row.every(({ node, rect }) => node.type === "button" &&
+          Math.abs(rect.height - size) <= 6 && Math.abs(rect.width - rect.height) <= 10)) {
+        return ["toolbar", "compact row of " + row.length + " square icon controls"];
+      }
+    }
+
+    function inferRow(owner, row) {
+      if (row.length < 3) return;
+      const parent = parentOf(owner);
+      const nav = owner.type === "navigation" ? owner :
+        owner.type === "list" && parent?.type === "navigation" && parent.childIds.length === 1 ? parent : null;
+      const match = classify(row, !!nav);
+      if (!match) return;
+      const [type, evidence] = match;
+      const joined = row.length === owner.childIds.length && owner.rect.height <= row[0].rect.height + (nav ? 32 : 24);
+      const target = nav || owner;
+      if (joined && (nav || wrappers.has(owner.type) || owner.type === "list")) {
+        const explicit = itemById.get(target.id).el.hasAttribute("role");
+        if (!explicit) {
+          target.type = type;
+          target.confidence = "medium";
+        }
+        target.visualType = type;
+        target.purpose = type === "toolbar" ? "actions" : "pagination";
+        target.evidence.push(evidence);
+        if (target !== owner && boxMatches(target.rect, owner.rect) && !itemById.get(owner.id).el.hasAttribute("role")) {
+          merge(owner, target);
+        }
+      } else if (!nav) {
+        addGroup(type, row.map(c => c.member), [evidence]);
+      }
+    }
+
+    // Identify rows in screen space, independent of DOM and CSS order.
+    // Split on large gaps and overlaps so separate groups cannot vote together.
+    for (const owner of [...nodes]) {
+      if (owner.childIds.length < 3 || boundaries.has(owner.type)) continue;
+      let ancestor = parentOf(owner);
+      while (ancestor && !boundaries.has(ancestor.type)) ancestor = parentOf(ancestor);
+      if (ancestor) continue;
+      let controls = owner.childIds.map(id => slot(byId.get(id))).filter(Boolean).sort((a, b) => a.y - b.y);
+      // Edge-aligned square tools can span multiple layers on a canvas.
+      // Keep them separate from a wider navigation rail with text labels.
+      if (controls.length >= 5 && owner.type !== "navigation") {
+        for (const right of [false, true]) {
+          const strip = controls.filter(({ rect: r, el, icon }) =>
+            Math.abs(right ? innerWidth - r.right : r.left) <= 16 && r.top >= 0 && r.bottom <= innerHeight &&
+            Math.abs(r.width - r.height) <= 6 && (icon || !el.innerText.trim()));
+          if (strip.length < 5 || !strip.every(({ rect: r }, i) => {
+            const gap = i ? r.top - strip[i - 1].rect.bottom : 0;
+            return Math.abs(r.left - strip[0].rect.left) <= 4 && gap >= -1 && gap <= 18;
+          })) continue;
+          addGroup("toolbar", strip.map(c => c.member), ["vertical strip of square controls at the viewport edge"]);
+          controls = controls.filter(c => !strip.includes(c));
+        }
+      }
+      // Repeated rows of icons can be a single picker or calendar grid.
+      if (controls.length >= 10 && controls.length === owner.childIds.length &&
+          controls.at(-1).y - controls[0].y > 6 && controls.every(c => c.icon)) continue;
+      for (let i = 0; i < controls.length;) {
+        let j = i + 1;
+        while (j < controls.length && controls[j].y - controls[i].y <= 6) j++;
+        const line = controls.slice(i, j).sort((a, b) => a.rect.left - b.rect.left);
+        let row = [];
+        for (const control of line) {
+          const gap = row.length && control.rect.left - row.at(-1).rect.right;
+          if (gap < -2 || gap > 18) {
+            inferRow(owner, row);
+            row = [];
+          }
+          row.push(control);
+        }
+        inferRow(owner, row);
+        i = j;
+      }
+    }
+  }
+
+  // Distinguish a floating decision surface from a card in the page
+  // and a notice along the bottom edge. The shade may be a separate layer.
+  function inferFloatingSurfaces(nodes, items) {
+    const w = innerWidth, h = innerHeight;
+    const fixed = new Set();
+    let shaded = false;
+    for (const { el, styles, rect: r } of items.values()) {
+      if (styles?.position !== "fixed") continue;
+      fixed.add(el);
+      if (r.left > 4 || r.top > 4 || r.right < w - 4 || r.bottom < h - 4) continue;
+      const { backgroundColor, opacity } = styles;
+      const translucent = !isTransparent(backgroundColor) && (Number(opacity) < 1 || backgroundColor.startsWith("rgba("));
+      const blur = getComputedStyle(el).backdropFilter;
+      if (translucent || (blur && blur !== "none")) shaded = true;
+    }
+    if (!fixed.size) return;
+    for (const node of nodes) {
+      if (!["panel", "dialog"].includes(node.type)) continue;
+      const r = node.rect;
+      if (r.width < Math.min(280, w * 0.75) || r.height < 80 || r.bottom <= 0 || r.top >= h) continue;
+      const el = items.get(node.id)?.el;
+      let layer = el;
+      while (layer && !fixed.has(layer)) layer = layer.parentElement;
+      if (!layer) continue;
+      const bottom = r.width >= w * 0.94 && Math.abs(r.bottom - h) <= 24;
+      if (node.type === "dialog") {
+        if (bottom && !shaded && r.height <= h * 0.5 && !el.matches(":modal")) {
+          node.visualType = "bottom-bar";
+          node.evidence.push("shallow edge-to-edge notice over an undimmed page");
+        } else if (!shaded && r.height <= h * 0.35 && Math.abs(r.bottom - h) <= 24 &&
+            Math.min(r.left, w - r.right) <= 24 && !el.matches(":modal,[aria-modal=true]") &&
+            !el.querySelector(editable) && el.querySelector("button,[role=button]")) {
+          node.visualType = "popover";
+          node.evidence.push("compact action panel in a bottom corner over an undimmed page");
+        }
+        continue;
+      }
+      const centered = Math.abs(r.left + r.right - w) < 24 && Math.abs(r.top + r.bottom - h) < 48 &&
+        r.width <= w * 0.95 && r.height > h * 0.22;
+      if (!(centered || (shaded && (bottom || Math.abs(r.left + r.right - w) < 24))) ||
+          r.height < 140 || (r.width >= w * 0.95 && r.height >= h * 0.98)) continue;
+      if (el.querySelector('dialog,[role=dialog],[role=alertdialog]') ||
+          !el.querySelector("button, [role=button], input[type=submit]")) continue;
+      if (!shaded && !el.querySelector("h1, h2, h3, [role=heading]")) continue;
+      node.type = node.visualType = node.purpose = "dialog";
+      node.confidence = "medium";
+      node.evidence.push(shaded ? "floating actions over a shaded page" : "centered fixed panel with heading and actions");
+      delete node.surface;
+    }
+  }
+
+  function inferVisualSearch(nodes, byId, itemById) {
+    const prompt = /^(?:(?:type to )?search|sök(?:ord|fält|ruta)?|ange sökord|suche|buscar|rechercher)\b/i;
+    const actions = nodes.filter(n => n.type === "button" && n.rect.width <= 56 && /^(search|sök)\b/i.test(n.name));
+    for (const node of nodes) {
+      if (!["text-input", "dropdown", "button"].includes(node.type)) continue;
+      const { width, height } = node.rect;
+      if (width < 96 || height < 16 || height > 72 || width < height * 2.5) continue;
+      const { el, styles } = itemById.get(node.id);
+      const parent = byId.get(node.parentId);
+      let reason;
+      if (node.type === "button") {
+        // A wide, leading prompt in a field-like surface can open a search
+        // dialog. Preserve the button semantics, including keyboard behavior.
+        const label = componentText(el).trim();
+        const key = el.querySelector("kbd");
+        const shortcut = /⌘|ctrl\b|\/$/i.test(label) || key;
+        if (width < (shortcut ? Math.max(136, height * 4) : Math.max(180, height * 5)) ||
+            node.purpose !== "action" || !prompt.test(label)) continue;
+        const aligned = /flex|grid/.test(styles.display) ?
+          ["normal", "start", "flex-start", "space-between"].includes(styles.justifyContent) :
+          ["left", "start"].includes(getComputedStyle(el).textAlign);
+        const framed = parent?.surface && Math.abs(parent.rect.width - width) <= 40 &&
+          Math.abs(parent.rect.height - height) <= 24;
+        // A growing prompt can push the shortcut to the far edge even
+        // when the entire flex group is nominally centered.
+        const trailingKey = key && key.getBoundingClientRect().left >= node.rect.left + width * 0.75;
+        if (!(aligned || trailingKey) ||
+            !(framed || parseFloat(styles.borderTopWidth) || !isTransparent(styles.backgroundColor))) continue;
+        reason = "wide search prompt aligned to the start of a field";
+      } else {
+        // A combobox can be the query editor for search suggestions. Exclude
+        // selects, listboxes and unrelated fields such as newsletter signups.
+        if (!(el.localName === "textarea" || (el.localName === "input" && ["text", "search"].includes(el.type)) ||
+              el.isContentEditable)) continue;
+        if (el.type === "search" || el.enterKeyHint === "search" || el.inputMode === "search") {
+          reason = "search input or keyboard hint";
+        } else if (width >= 180 && /^(type|enter) keywords?\b/i.test(el.getAttribute("placeholder")?.trim()) &&
+            nodes.some(n => ["header", "top-bar"].includes(n.visualType) && rectContains(n.rect, node.rect))) {
+          reason = "keyword prompt in a wide field inside a masthead";
+        } else if (parent?.type === "toolbar" && /^(filter|filtrera)\b/i.test(el.getAttribute("placeholder")?.trim())) {
+          reason = "query field with a filter prompt in a row of controls";
+        } else if (prompt.test(node.name) || prompt.test(el.getAttribute("placeholder")?.trim())) {
+          reason = "wide editable field with a search prompt";
+        } else if (parent?.type === "search" && parent.rect.height <= 72 && width >= parent.rect.width * 0.6) {
+          reason = "wide editable field in a search region";
+        } else if (width >= 180 && actions.some(n =>
+            Math.abs(n.rect.top + n.rect.bottom - node.rect.top - node.rect.bottom) <= 10 &&
+            (Math.abs(n.rect.left - node.rect.left) < 8 || Math.abs(n.rect.right - node.rect.right) < 8 ||
+             Math.abs(n.rect.left - node.rect.right) < 8))) {
+          reason = "compact search action aligned to a field edge";
+        } else if (parent?.type === "form" && parent.childIds.length === 2 &&
+            parent.rect.height <= 72 && width >= parent.rect.width * 0.75) {
+          const action = byId.get(parent.childIds.find(id => id !== node.id));
+          if (action?.type === "button" && action.rect.top < node.rect.bottom && action.rect.bottom > node.rect.top &&
+              (/^(?:search|sök|find|query)\b/i.test(action.name) ||
+               (width >= 280 && action.rect.width <= 44 && /^compute\b/i.test(action.name)))) {
+            reason = "single query field beside a search or compute action";
+          }
+        }
+        if (!reason) continue;
+        node.type = "search-input";
+      }
+      node.visualType = "search-input";
+      node.purpose = "search";
+      node.confidence = "medium";
+      node.evidence.push(reason);
+    }
+  }
+
+  // Distinguish global navigation from a local menu or the title of a card.
+  // Reuse a single visible bar even when the page itself has a painted frame.
+  function inferVisualHeader(nodes, byId, create, ordered) {
+    const wide = r => r.width >= innerWidth * 0.55 && r.left < innerWidth && r.right > 0;
+    if (nodes.some(n => ["header", "top-bar"].includes(n.visualType) && wide(n.rect) && n.rect.top < innerHeight && n.rect.bottom > 0)) return;
+    const roots = nodes.filter(n => n.parentId === "page");
+    const main = roots.find(n => n.type === "main-content" && wide(n.rect));
+    const action = n => n.type === "link" || n.type === "button";
+
+    for (const node of nodes) {
+      const r = node.rect;
+      if (!wide(r) || r.top < -2 || r.top > innerHeight * 0.4 || r.height < 30 || r.height > innerHeight / 4) continue;
+      const fixedBar = node.type === "panel" && node.layout?.position === "fixed" &&
+        r.top <= 2 && r.width >= innerWidth * 0.9 && r.height <= 96;
+      if (!fixedBar && !["panel-header", "navigation"].includes(node.visualType)) continue;
+      const owner = byId.get(node.parentId);
+      const wrapped = owner.type === "panel" && owner.parentId === "page" &&
+        rectContains(owner.rect, r) && rectContains(r, owner.rect);
+      if (node.type === "panel-header" && !wrapped) {
+        if (r.top > 24 || owner.type !== "panel" || owner.rect.height < innerHeight * 0.85 ||
+            !nodes.some(n => n.parentId === node.id && n.type === "navigation")) continue;
+        node.type = node.visualType = node.purpose = "header";
+        node.evidence.push("wide masthead with navigation at the top of a page-sized surface");
+        return;
+      }
+      const shell = owner === main && main.confidence === "low" && r.top <= 2 && r.width >= innerWidth * 0.9;
+      if (node.parentId !== "page" && !wrapped && !shell && !fixedBar) continue;
+      // Advertising or a notice can push the first navigation row down.
+      if (r.top > 24) {
+        if (!main || main.rect.top < r.bottom - 2 || main.rect.top - r.bottom > 48) continue;
+        const notice = roots.some(n => n.type === "alert" && Math.abs(n.rect.bottom - r.top) <= 2);
+        if (!notice && nodes.some(n => n.type === "heading" && n.rect.top < r.top)) continue;
+      }
+      const controls = nodes.filter(n => {
+        if (!action(n) || n.rect.top >= r.bottom || n.rect.bottom <= r.top ||
+            n.rect.left < r.left - 2 || n.rect.right > r.right + 2) return false;
+        for (let p = byId.get(n.parentId); p; p = byId.get(p.parentId)) if (p === node) return true;
+        return false;
+      });
+      const brandRow = r.top <= 2 && r.width >= innerWidth * 0.9 && r.height <= 96 &&
+        controls.some(n => n.type === "link" && n.rect.left < innerWidth * 0.15) &&
+        ordered.some(i => i.rect.left > innerWidth * 0.75 && rectContains(r, i.rect) && hasDirectText(i.el));
+      if (!brandRow && (controls.length < 3 || !controls.some(n => n.type === "link") ||
+          controls.map(n => n.rect).reduce(mergeRects).width < r.width * 0.55)) continue;
+      node.visualType = "header";
+      if (fixedBar || node.type === "panel-header") {
+        node.type = node.purpose = "header";
+        delete node.surface;
+      } else node.purpose = "global-navigation";
+      node.evidence.push("broad leading navigation row with distributed controls");
+      return;
+    }
+
+    // Loose utility controls above a separate main area can form one strip.
+    if (!main || main.rect.top < 32 || main.rect.top > Math.min(200, innerHeight / 4)) return;
+    const row = roots.filter(n => n.rect.top >= 0 && n.rect.bottom <= main.rect.top + 2);
+    if (!row.every(n => ["link", "button", "search", "list", "media"].includes(n.type)) ||
+        row.filter(action).length < 3 || !row.some(n => n.type === "link")) return;
+    const bounds = row.map(n => n.rect).reduce(mergeRects);
+    const compact = main.rect.top <= 72 && bounds.right >= innerWidth * 0.9 && row.some(n => n.type === "button");
+    if (bounds.top > 24 || (!wide(bounds) && !compact)) return;
+    const rect = { left: 0, top: 0, right: innerWidth, bottom: main.rect.top, width: innerWidth, height: main.rect.top };
+    const bar = create("top-bar", rect, ["leading links and controls above a distinct main area"]);
+    nodes.push(bar);
+    for (const child of row) child.parentId = bar.id;
+  }
+
+  // Match a row of filters or view selectors and actions to the two edges
+  // of a table. Keep the existing subgroups and their explicit relationships.
+  function inferTableToolbars(nodes, byId, create, items) {
+    const children = Map.groupBy(nodes, n => n.parentId);
+    const frame = new Set(["panel", "group", "section", "region", "tab-panel"]);
+    const field = new Set(["search-input", "dropdown", "tab-bar"]);
+    const action = new Set(["button", "button-group"]);
+    function slots(n) {
+      if (n.type === "form" && !n.surface && children.get(n.id)?.length === 1 &&
+          children.get(n.id)[0].visualType === "search-input") return children.get(n.id);
+      if (!n.surface && ["section", "group", "input-group"].includes(n.type)) {
+        return (children.get(n.id) || []).flatMap(slots);
+      }
+      return [n];
+    }
+
+    for (const table of nodes) {
+      if (table.type !== "table" && table.type !== "data-grid") continue;
+      let { left, right, top } = table.rect;
+      let parent = byId.get(table.parentId);
+      // A scrolling grid can be wider than its visible frame. Only step
+      // through flush frames, never a separate card or a titled panel.
+      while (parent && frame.has(parent.type) && parent.visualType !== "card" &&
+             Math.abs(parent.rect.top - top) <= 4) {
+        left = Math.max(left, parent.rect.left);
+        right = Math.min(right, parent.rect.right);
+        top = parent.rect.top;
+        parent = byId.get(parent.parentId);
+      }
+      if (!parent || right - left < 240) continue;
+      let owner = parent;
+      while (owner && !["form", "toolbar", "navigation", "table", "data-grid"].includes(owner.type)) {
+        owner = byId.get(owner.parentId);
+      }
+      if (owner) continue;
+
+      // A titled strip may be painted separately, flush with the top of
+      // a scrolling table. Look for its bottom row, leaving the title alone.
+      left = Math.max(left, parent.rect.left);
+      right = Math.min(right, parent.rect.right);
+      const strip = (children.get(parent.id) || []).find(n => n.visualType === "panel" &&
+        Math.abs(n.rect.bottom - top) <= 2 && Math.abs(n.rect.left - left) <= 4 &&
+        Math.abs(n.rect.right - right) <= 4 && n.rect.height <= 240 &&
+        children.get(n.id)?.some(c => c.type === "heading"));
+      if (strip) parent = strip;
+
+      // Controls can be positioned on another layer over the table's panel.
+      const members = children.get(parent.id).filter(n => n.parentId === parent.id);
+      if (parent.visualType === "panel") {
+        for (const n of children.get(parent.parentId) || []) {
+          if (n !== parent && n.parentId === parent.parentId && rectContains(parent.rect, n.rect)) members.push(n);
+        }
+      }
+      let row = members.filter(n => n.rect.right > left && n.rect.left < right &&
+        n.rect.bottom <= top + 1 && n.rect.bottom >= top - 32);
+      // On a narrow strip the last action may wrap onto its own line.
+      // Require a query plus adjacent controls on the preceding line.
+      let wrapped;
+      if (strip && right - left <= 540 && row.length === 1 && row[0].visualType === "button" &&
+          row[0].rect.height <= 56 && Math.abs(row[0].rect.left - left) <= 16) {
+        wrapped = row[0];
+        const query = members.find(n => n.rect.bottom <= wrapped.rect.top &&
+          wrapped.rect.top - n.rect.bottom <= 24 && slots(n).some(part => part.visualType === "search-input"));
+        if (!query) continue;
+        // A short icon beside a tall query box leaves a larger gap below it.
+        // Read controls crossing the same centerline as one row.
+        const middle = (query.rect.top + query.rect.bottom) / 2;
+        row = members.filter(n => n.rect.top < middle && n.rect.bottom > middle);
+        if (row.length < 2) continue;
+      }
+      // A filter form may wrap to two lines on a small screen. It is a
+      // toolbar visually when the controls and table share the same width.
+      if (row.length === 1) {
+        const band = row[0];
+        const form = band.type === "panel-header" && children.get(band.id)?.length === 1 ?
+          children.get(band.id)[0] : band;
+        if (form.type !== "form" || Math.abs(band.rect.left - left) > 16 ||
+            Math.abs(band.rect.right - right) > 16 || band.rect.height > 144) continue;
+        const parts = (children.get(form.id) || []).flatMap(slots);
+        if (parts.length >= 3 && parts.some(n => n.visualType === "search-input") &&
+            parts.some(n => n.visualType === "dropdown") && parts.some(n => action.has(n.visualType)) &&
+            parts.every(n => field.has(n.visualType) || action.has(n.visualType))) {
+          form.visualType = "toolbar";
+          form.purpose = "actions";
+          form.evidence.push("search, filters and actions in a strip immediately above the table");
+        }
+        continue;
+      }
+      if (row.length < 2 || row.length > 12) continue;
+      row.sort((a, b) => a.rect.left - b.rect.left);
+      const rect = row.map(n => n.rect).reduce(mergeRects);
+      if (Math.abs(rect.left - left) > 16 || Math.abs(rect.right - right) > (wrapped ? 40 : 16) ||
+          rect.height > 64 || row.some(({ rect: r }, i) => r.height < 18 ||
+            Math.abs(r.top + r.bottom - rect.top - rect.bottom) > 12 ||
+            (i && row[i - 1].rect.right > r.left + 2))) continue;
+
+      // On phones, a full-width query field may sit one line above the
+      // dropdown and action. Require both edges to match the lower line.
+      if (wrapped) {
+        row.push(wrapped);
+        Object.assign(rect, mergeRects(rect, wrapped.rect));
+      } else if (rect.width <= 540 && row.some(n => n.type === "dropdown") && row.some(n => action.has(n.type))) {
+        const above = members.filter(n => n.visualType === "search-input" && n.rect.bottom <= rect.top &&
+          rect.top - n.rect.bottom <= 16 && Math.abs(n.rect.left - rect.left) <= 4 &&
+          Math.abs(n.rect.right - rect.right) <= 4);
+        if (above.length === 1) {
+          row.unshift(above[0]);
+          Object.assign(rect, mergeRects(rect, above[0].rect));
+        }
+      }
+      const parts = row.flatMap(slots);
+      const existing = row.find(n => n.type === "toolbar");
+      const filters = parts.filter(n => n === existing || field.has(n.visualType)).map(n => n.visualType);
+      const scopedSearch = filters.length === 2 && filters.includes("search-input") && filters.includes("dropdown");
+      const looksLikeAction = n => {
+        if (action.has(n.visualType)) return true;
+        const style = items.get(n.id)?.styles;
+        return n.type === "link" && style && n.rect.height >= 28 &&
+          (!isTransparent(style.backgroundColor) || Math.abs(n.rect.width - n.rect.height) <= 2);
+      };
+      const compactActions = strip && rect.width <= 540 && parts.length === 2 &&
+        parts.every(n => looksLikeAction(n) && n.rect.width >= rect.width * 0.4);
+      if (existing?.confidence === "high" || !parts.some(n => action.has(n.visualType)) ||
+          (filters.length !== 1 && !scopedSearch && !compactActions) ||
+          parts.some(n => n !== existing && !field.has(n.visualType) && !looksLikeAction(n))) continue;
+      const evidence = "aligned row of controls spanning the table immediately below";
+      const toolbar = existing || create("toolbar", rect, [], parent.id);
+      if (!existing) nodes.push(toolbar);
+      toolbar.parentId = parent.id;
+      toolbar.rect = rect;
+      toolbar.purpose = "actions";
+      toolbar.evidence.push(evidence);
+      for (const n of row) if (n !== toolbar) n.parentId = toolbar.id;
+    }
+  }
+
+  // Read short lines inside a painted surface in visual order. A dashboard
+  // caption and its value often have no heading, or sit in separate layers.
+  function surfaceText(surfaces, ordered, byId) {
+    const candidates = surfaces.filter(n => n.rect.width >= 120 && n.rect.height >= 56 &&
+      n.rect.width < innerWidth * 0.98 && n.rect.height < innerHeight * 1.5);
+    if (!candidates.length) return new Map();
+    const lines = new Map();
+    for (const { el, styles, rect } of ordered) {
+      if (!styles || !hasDirectText(el) || rect.height < 10 || rect.width < 5) continue;
+      const owner = candidates.find(n => rect.top >= n.rect.top && rect.top < n.rect.top + 144 &&
+        rectContains(n.rect, rect));
+      if (!owner || el.closest(editable + ",button,a,label,[role=button],table,[role=grid]")) continue;
+      const text = Array.from(el.childNodes).filter(n => n.nodeType === Node.TEXT_NODE)
+        .map(n => n.data).join(" ").trim().replace(/\s+/g, " ");
+      if (!text || text.length > 72) continue;
+      if (!lines.has(owner)) lines.set(owner, []);
+      lines.get(owner).push({ text, rect, size: parseFloat(styles.fontSize), weight: parseFloat(styles.fontWeight) });
+    }
+
+    const metrics = new Map();
+    for (const [panel, parts] of lines) {
+      parts.sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
+      const title = parts.find(p => p.rect.top - panel.rect.top <= 56 && /\p{L}/u.test(p.text));
+      if (!title) continue;
+      const children = panel.childIds.map(id => byId.get(id));
+      const content = children.some(n => ["table", "data-grid", "chart", "form", "tab-bar"].includes(n.type));
+      if (content && !panel.name && title.weight >= 550 && title.size >= 15 &&
+          !children.some(n => n.type === "heading")) {
+        panel.name = title.text;
+        panel.evidence.push("prominent title above panel content");
+      }
+      if (content || panel.rect.height > 320 || title.text.length > 48) continue;
+      // Compact counters often show "132 Sales" over "12 waiting payments".
+      // Require a second, quieter count on the same axis before accepting it.
+      if (panel.rect.height <= 104 && title.weight >= 500 && /^\p{Nd}[\p{Nd}.,]*\s+\p{L}/u.test(title.text) &&
+          parts.some(p => p !== title && p.rect.top >= title.rect.bottom - 2 && p.weight < title.weight &&
+            Math.abs(p.rect.left - title.rect.left) <= 4 && /^\p{Nd}/u.test(p.text))) {
+        metrics.set(panel, title.text.replace(/^[\p{Nd}.,]+\s+/u, ""));
+        continue;
+      }
+      const value = parts.find(p => p.rect.top >= title.rect.bottom - 3 &&
+        Math.abs(p.rect.left - title.rect.left) <= 16 && p.size >= Math.max(18, title.size * 1.25) &&
+        p.text.length <= 28 && /\p{Nd}/u.test(p.text) && !/\p{L}{5}/u.test(p.text));
+      if (value) metrics.set(panel, title.text);
+    }
+    return metrics;
+  }
+
+  // Combine visual observations before naming, measuring gaps, assigning
+  // findings, or linking controls. A region can have zero, one or many sources.
+  function composeRegions(model, byId, ordered, paint, elementToComponent, layoutItems) {
+    const { nodes, rootId } = model;
+    const items = new Map(ordered.map(item => [getUxlyId(item.el), item]));
+    const aliases = new Map();
+    const columns = [];
+    let serial = 0;
+    function create(type, rect, evidence, parentId = rootId) {
+      const node = { id: "visual-" + ++serial, type, visualType: type, purpose: type, name: "",
+        confidence: "medium", evidence, selector: "", rect, parentId, childIds: [] };
+      byId.set(node.id, node);
+      nodes.push(node);
+      return node;
+    }
+    function merge(from, into) {
+      if (from.id === into.id) return;
+      aliases.set(from.id, into.id);
+      into.name ||= from.name;
+    }
+    function resolve(id) {
+      while (aliases.has(id)) id = aliases.get(id);
+      return id;
+    }
+    function addGroup(type, members, evidence) {
+      const rect = members.map(m => m.rect).reduce(mergeRects);
+      const group = create(type, rect, evidence, members[0].parentId);
+      if (type === "toolbar") group.purpose = "actions";
+      for (const child of members) child.parentId = group.id;
+    }
+    inferVisualSearch(nodes, byId, items);
+    inferFloatingSurfaces(nodes, items);
+    inferVisualControls(nodes, byId, items, merge, addGroup);
+
+    for (const { type, rect, evidence, parts, confidence } of visualColumns(layoutItems, paint.rails)) {
+      const layerIds = parts.map(item => getUxlyId(item.el));
+      const layers = layerIds.map(id => byId.get(id)).filter(n => n &&
+        ["panel", "section", "main-content", "region", "group"].includes(n.type));
+      const region = layers.length === 1 ? layers[0] : create(type, rect, evidence);
+      Object.assign(region, { type, visualType: type, purpose: type, rect, confidence, evidence, parentId: rootId });
+      delete region.surface;
+      if (layerIds.length > 1) evidence.push("overlapping or continuous layers");
+      for (const other of layers) merge(other, region);
+      for (const id of layerIds) if (!byId.has(id)) elementToComponent[id] = region.id;
+      columns.push(region);
+    }
+
+    // Work from the controls outwards so an arbitrary number of layers
+    // around the same toolbar collapses to one visible group.
+    for (let i = nodes.length - 1; i > 0; i--) {
+      const node = nodes[i];
+      if (aliases.has(node.id)) continue;
+      const r = node.rect;
+      if (node.type === "panel" && r.width >= innerWidth * 0.95 && r.height >= innerHeight * 0.9 &&
+          columns.some(c => rectContains(r, c.rect))) {
+        aliases.set(node.id, rootId);
+        continue;
+      }
+      if (node.childIds.length !== 1) continue;
+      const child = byId.get(resolve(node.childIds[0]));
+      if (child === node || !rectContains(r, child.rect) ||
+          r.width - child.rect.width > 20 || r.height - child.rect.height > 20) continue;
+      if (node.type === "toolbar" && ["toolbar", "button-group"].includes(child.type)) {
+        merge(child, node);
+      } else if (child.type === "toolbar" && ["section", "panel", "group"].includes(node.type)) {
+        child.parentId = node.parentId;
+        child.rect = r;
+        merge(node, child);
+      }
+    }
+
+    // A colored rectangle becomes a group only when it organizes content.
+    // A picture, swatch or decorative strip alone is insufficient.
+    for (const rect of paint.panels) {
+      const matches = nodes.some(n => n.id !== rootId && !aliases.has(n.id) &&
+        ["left", "right", "top", "bottom"].every(k => Math.abs(n.rect[k] - rect[k]) <= 8));
+      if (matches) continue;
+      const inside = nodes.filter(n => rectContains(rect, n.rect));
+      if (!inside.some(n => n.type === "heading") ||
+          !inside.some(n => ["link", "button", "text-input", "dropdown", "list"].includes(n.type))) continue;
+      const panel = create("panel", rect, ["continuous fill around a heading and content in rendered pixels"]);
+      panel.surface = { background: true, border: false, shadow: false };
+    }
+
+    // Concentric surfaces without an independent edge are one panel. Narrow
+    // strips flush against a card's edges are its header and footer.
+    const panels = nodes.filter(n => n.surface && !aliases.has(n.id));
+    for (const node of panels) {
+      const outer = byId.get(node.parentId);
+      if (!outer?.surface || aliases.has(outer.id) || !rectContains(outer.rect, node.rect)) continue;
+      const r = node.rect, b = outer.rect;
+      if (b.width - r.width > 6) continue;
+      if (b.height - r.height <= 6 && !node.surface.shadow && !node.surface.border && node.type === "panel") {
+        merge(node, outer);
+      } else if ((outer.visualType === "card" || (outer.visualType === "panel" &&
+          (outer.surface.border || outer.surface.shadow) && !node.surface.shadow &&
+          (node.surface.bottomBorder || node.surface.border))) && ["card", "panel"].includes(node.type) &&
+          r.height < b.height * 0.6 && (r.top - b.top < 3 || b.bottom - r.bottom < 3)) {
+        const part = r.top - b.top < 3 ? "panel-header" : "panel-footer";
+        node.type = node.visualType = node.purpose = part;
+        node.evidence.push("flush strip at surface edge");
+        delete node.surface;
+      }
+    }
+
+    const remaining = nodes.filter(n => !aliases.has(n.id));
+    // A control painted on a separate layer belongs to the surface underneath
+    // it. Prefer the smallest containing surface. Keep existing subgroups and
+    // scrolling contents together, including children extending off their edge.
+    const surfaces = panels.filter(n => n.surface && !aliases.has(n.id))
+      .sort((a, b) => rectArea(a.rect) - rectArea(b.rect));
+    const layout = new Set([rootId, ...columns.map(n => n.id)]);
+    function wouldCycle(parent, node) {
+      for (let p = parent; p; p = byId.get(resolve(p.parentId))) {
+        if (p === node) return true;
+      }
+      return false;
+    }
+    function enclosing(rect, current) {
+      const area = rectArea(rect);
+      const panel = surfaces.find(n => n !== current && rectArea(n.rect) > area &&
+        rectContains(n.rect, rect) && n.rect.width < innerWidth * 0.97 && !wouldCycle(n, current));
+      return panel || columns.find(n => rectContains(n.rect, rect));
+    }
+    for (const node of remaining) {
+      node.childIds = [];
+      if (layout.has(node.id)) continue;
+      const owner = byId.get(resolve(node.parentId));
+      node.parentId = owner.id;
+      if (owner.id === rootId && node.type === "panel-header") {
+        node.type = node.visualType = node.purpose = "header";
+      }
+      if (["dialog", "header", "footer", "top-bar"].includes(node.type)) continue;
+      if (layout.has(owner.id) || owner.surface) {
+        const surface = enclosing(node.rect, node);
+        if (surface && (owner.id === rootId || !rectContains(owner.rect, node.rect) ||
+            rectArea(surface.rect) < rectArea(owner.rect))) node.parentId = surface.id;
+      }
+    }
+    inferVisualHeader(remaining, byId, create, ordered);
+    inferTableToolbars(remaining, byId, create, items);
+    for (const node of remaining) {
+      if (node.parentId) byId.get(node.parentId).childIds.push(node.id);
+    }
+
+    // Repeated self-contained blocks with a title and an action or image
+    // read as cards even when no framework component wraps them.
+    const metrics = surfaceText(surfaces, ordered, byId);
+    const peers = surfaces.filter(n => metrics.has(n) || (n.visualType === "panel" && n.rect.width >= 120 && n.rect.height >= 76 &&
+      n.childIds.some(id => byId.get(id).type === "heading") &&
+      n.childIds.some(id => ["button", "link", "media"].includes(byId.get(id).type))));
+    for (const node of peers) {
+      const r = node.rect;
+      if (!peers.some(p => p !== node && metrics.has(p) === metrics.has(node) && Math.abs(r.width - p.rect.width) <= 6 &&
+          Math.abs(r.height - p.rect.height) <= (metrics.has(node) ? Math.max(12, r.height * 0.25, p.rect.height * 0.25) : 12) &&
+          (Math.abs(r.top - p.rect.top) <= 6 ||
+            Math.abs(r.left - p.rect.left) <= 6) && !rectsOverlapOrAdjacent(r, p.rect, 0))) continue;
+      node.visualType = "card";
+      if (node.type === "panel") node.type = node.purpose = "card";
+      if (metrics.has(node)) {
+        node.purpose = "metric";
+        node.name ||= metrics.get(node);
+        node.evidence.push("repeated surface with a caption and emphasized numeric value");
+      } else node.evidence.push("repeated aligned surface with title and content");
+    }
+
+    // Rebuild in reading order. IDs remain capture-local, even for CSS-only
+    // regions with no corresponding DOM element.
+    model.nodes = [];
+    function visit(node) {
+      model.nodes.push(node);
+      const children = node.childIds.map(id => byId.get(id)).sort((a, b) =>
+        a.rect.top - b.rect.top || a.rect.left - b.rect.left);
+      node.childIds = children.map(n => n.id);
+      let previous;
+      for (const child of children) {
+        const r = child.rect;
+        if (node.id !== rootId && !rectContains(node.rect, r)) child.extendsParent = true;
+        if (previous) {
+          const a = previous.rect;
+          const dx = Math.max(a.left, r.left) - Math.min(a.right, r.right);
+          const dy = Math.max(a.top, r.top) - Math.min(a.bottom, r.bottom);
+          child.previousSibling = { id: previous.id, gapX: Math.max(0, dx), gapY: Math.max(0, dy),
+            overlapArea: Math.min(0, dx) * Math.min(0, dy) };
+        }
+        visit(child);
+        previous = child;
+      }
+    }
+    visit(byId.get(rootId));
+    for (const id of aliases.keys()) byId.delete(id);
+    for (const [id, item] of items) {
+      const owner = resolve(elementToComponent[id]);
+      if (owner) elementToComponent[id] = owner;
+      else {
+        const surface = enclosing(item.rect);
+        if (surface) elementToComponent[id] = surface.id;
+      }
+    }
+    return surfaces.filter(node => node.surface);
+  }
+
+  function buildPageModel(elements, charts, layoutItems, paint = { rails: [], panels: [] }) {
+    const root = { id: "page", type: "page", visualType: "page", purpose: "page",
+      selector: "body", parentId: null, childIds: [], name: document.title.slice(0, 120),
+      rect: roundRect(document.body.getBoundingClientRect()), confidence: "high", evidence: ["document"] };
+    const model = { version: 1, rootId: root.id, nodes: [root], relations: [] };
+    const byId = new Map([[root.id, root]]);
+    const byElement = new Map();
+    const elementToComponent = {};
+    // Keep off-canvas menus out of the visible tree. The independent
+    // overflow and hit-test checks still inspect the underlying elements.
+    const outside = new Set();
+    const ltr = getComputedStyle(document.documentElement).direction === "ltr";
+    elements = elements.filter(({ el, rect, styles }) => {
+      if (rect.left < innerWidth && rect.right > 0) return true;
+      const positioned = styles.position === "absolute" || styles.position === "fixed";
+      if (!outside.has(el.parentElement) && !(positioned && (styles.position === "fixed" ||
+          (ltr ? rect.right + scrollX <= 0 : rect.left + scrollX >= innerWidth)))) return true;
+      outside.add(el);
+      return false;
+    });
+    const items = new Map(elements.map(item => [item.el, item]));
+    for (const { el, selector, rect } of charts) {
+      if (!el.closest('[inert], [aria-hidden=true]')) items.set(el, { el, selector, rect, tag: "svg" });
+    }
+
+    // References can point backwards, forwards or outside a form. Resolve
+    // endpoints first so even an unstyled description can get its own node.
+    const referenced = new Map(), links = [];
+    function link(from, type, to, source) {
+      if (from === to || !items.has(from) || !items.has(to)) return;
+      if (!referenced.has(from)) referenced.set(from, type === "labels" ? "label" :
+        type === "describes" ? "description" : "control");
+      if (!referenced.has(to)) referenced.set(to, "region");
+      links.push({ from, type, to, source });
+    }
+    for (const { el, tag } of elements) {
+      if (tag === "label") link(el, "labels", el.control, el.htmlFor ? "for" : "wrapping label");
+      if (el.form && el.hasAttribute("form")) link(el, "belongs-to", el.form, "form");
+      for (const attr of ["aria-controls", "aria-labelledby", "aria-describedby"]) {
+        const ids = el.getAttribute(attr);
+        if (!ids) continue;
+        for (const id of new Set(ids.trim().split(/\s+/))) {
+          const ref = document.getElementById(id);
+          if (attr === "aria-controls") link(el, "controls", ref, attr);
+          else link(ref, attr === "aria-labelledby" ? "labels" : "describes", el, attr);
+        }
+      }
+    }
+
+    function closestNode(el) {
+      while (el && !byElement.has(el)) el = el.parentElement;
+      return byElement.get(el) || root;
+    }
+
+    // Collect potential anchors and named controls. Geometry can join layers
+    // or add an independent region before any edges are committed.
+    const namedTypes = new Set(["heading", "button", "link", "label", "tab", "radio", "checkbox", "menu-item", "disclosure-button"]);
+    const clean = text => (text || "").trim().replace(/\s+/g, " ").slice(0, 120);
+    const labelText = ref => clean(componentText(ref) || ref?.getAttribute("alt"));
+    const ordered = charts.length ? Array.from(document.body.querySelectorAll("*"), el => items.get(el)).filter(Boolean) : elements;
+    for (const item of ordered) {
+      const { el, selector, rect, tag, styles } = item;
+      const parent = closestNode(el.parentElement);
+      const classification = tag === "svg" ?
+        { type: "chart", visualType: "chart", purpose: "data", confidence: "medium", evidence: ["SVG chart signals"] } :
+        classifyComponent(item, parent, referenced.get(el), items);
+      const id = getUxlyId(el);
+      if (!classification) {
+        if (parent !== root) elementToComponent[id] = parent.id;
+        continue;
+      }
+
+      // Label text can come from an offscreen or visually hidden reference.
+      // Only rendered nodes participate in the geometric graph.
+      const labelledBy = (el.getAttribute("aria-labelledby") || "").trim();
+      let name = labelledBy && clean(labelledBy.split(/\s+/).map(id => labelText(document.getElementById(id))).join(" "));
+      name ||= clean(el.getAttribute("aria-label") || el.getAttribute("alt"));
+      if (!name && el.matches("input,textarea,select,button") && el.labels?.length) {
+        name = clean(Array.from(el.labels, labelText).join(" "));
+      }
+      if (!name && namedTypes.has(classification.type)) name = clean(componentText(el));
+      const node = { id, ...classification, name, selector, rect, parentId: parent.id, childIds: [] };
+      if (node.surface) {
+        node.surface.radius = styles.borderRadius;
+        node.surface.bottomBorder = parseFloat(styles.borderBottomWidth) > 0;
+      }
+      if (styles) {
+        node.layout = {
+          display: styles.display, position: styles.position, gap: styles.gap,
+          padding: [styles.paddingTop, styles.paddingRight, styles.paddingBottom, styles.paddingLeft].map(parseFloat),
+        };
+      }
+      parent.childIds.push(id);
+      model.nodes.push(node);
+      byId.set(id, node);
+      byElement.set(el, node);
+      elementToComponent[id] = id;
+    }
+
+    const panels = composeRegions(model, byId, ordered, paint, elementToComponent, layoutItems);
+    for (const [el, node] of byElement) if (!byId.has(node.id)) byElement.delete(el);
+    const relationKeys = new Set();
+    for (const { from, to, type, source } of links) {
+      const a = elementToComponent[getUxlyId(from)], b = elementToComponent[getUxlyId(to)];
+      const key = [a, type, b].join("/");
+      if (!a || !b || a === b || relationKeys.has(key)) continue;
+      relationKeys.add(key);
+      model.relations.push({ from: a, to: b, type, confidence: "high", evidence: [source] });
+    }
+    // A single owned heading is a useful display name, not an ARIA assertion.
+    for (const node of model.nodes) {
+      if (!regionTypes.has(node.type) || node.name) continue;
+      const headings = node.childIds.map(id => byId.get(id)).flatMap(child =>
+        child.type === "panel-header" ? child.childIds.map(id => byId.get(id)) : [child])
+        .filter(child => child.type === "heading" && child.name);
+      if (headings.length === 1) node.name = headings[0].name;
+    }
+
+    // Build element → component mapping (smallest containing component wins)
+    // Map each element's uxlyId to its smallest containing component's uxlyId
+    function context(el, types) {
+      let node = byId.get(elementToComponent[getUxlyId(el)]);
+      while (node && !types.includes(node.type)) node = byId.get(node.parentId);
+      return node?.type;
+    }
+
+    // Project the same visual tree. Members of one surface need not occupy
+    // adjacent DOM slots, and a synthetic group has no element of its own.
+    const units = new Map(model.nodes.map(node => [node.id, { type: node.type, rect: node.rect,
+      selector: node.selector, uxlyId: node.id, ownMemberCount: 0, members: [] }]));
+    for (const { el, tag, selector, rect } of ordered) {
+      const owner = units.get(elementToComponent[getUxlyId(el)]);
+      if (!owner) continue;
+      owner.ownMemberCount++;
+      if (owner.members.length < 20) owner.members.push({ tag, selector, rect });
+    }
+    for (let i = model.nodes.length - 1; i > 0; i--) {
+      const node = model.nodes[i], unit = units.get(node.id);
+      unit.children = node.childIds.map(id => units.get(id));
+      unit.memberCount = unit.ownMemberCount;
+      for (const child of unit.children) {
+        unit.memberCount += child.memberCount;
+        if (unit.members.length < 20) unit.members.push(...child.members.slice(0, 20 - unit.members.length));
+      }
+    }
+    const visualUnits = root.childIds.map(id => units.get(id));
+    return { model, visualUnits, byElement, byId, elementToComponent, panels, context };
+  }
+
+  function analyzePageStructure(model) {
+    const nodes = new Map(model.nodes.map(node => [node.id, node]));
+    const patterns = [], issues = [];
+    const isPanel = node => ["panel", "card"].includes(node.visualType);
+    const isTable = node => node.type === "table" || node.type === "data-grid";
+    const isBody = node => isTable(node) || node.type === "list" || node.type === "chart";
+    const isPager = node => node.type === "pagination" || node.purpose === "pagination";
+
+    function ancestor(node, matches) {
+      for (let parent = nodes.get(node.parentId); parent; parent = nodes.get(parent.parentId)) {
+        if (matches(parent)) return parent;
+      }
+    }
+
+    // Both elements must occupy the same column. A side rail is neither
+    // above nor below the content it flanks.
+    function placement(a, b) {
+      const overlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      if (overlap < Math.min(a.width, b.width) / 2) return null;
+      if (a.bottom <= b.top) return "above";
+      if (a.top >= b.bottom) return "below";
+      return null;
+    }
+
+    // A nested panel owns its own slots. Ignore lists inside toolbars,
+    // navigation and tables when identifying the panel's main content.
+    const slots = model.nodes.filter(node => node.visualType === "toolbar" || isBody(node));
+    const owners = Map.groupBy(slots, node => ancestor(node, p =>
+      isPanel(p) || isBody(p) || p.visualType === "toolbar" || p.type === "navigation" || isPager(p)));
+    const observations = [];
+    for (const [panel, parts] of owners) {
+      if (!panel || !isPanel(panel) || parts.length !== 2) continue;
+      const toolbar = parts.find(p => p.visualType === "toolbar"), body = parts.find(isBody);
+      if (!toolbar || !body) continue;
+      const position = placement(toolbar.rect, body.rect);
+      if (position) observations.push({ panel, toolbar, body, position });
+    }
+
+    const peers = Map.groupBy(observations, ({ panel, body }) =>
+      JSON.stringify([panel.parentId, panel.visualType, body.type]));
+    for (const group of peers.values()) {
+      const above = group.filter(item => item.position === "above");
+      const below = group.filter(item => item.position === "below");
+      const [support, exceptions] = above.length > below.length ? [above, below] : [below, above];
+      if (support.length < 3 || exceptions.length > 1) continue;
+      const { panel, body, position } = support[0];
+      patterns.push({ type: "toolbar-placement", parentId: panel.parentId, bodyType: body.type,
+        position, sampleSize: group.length, supportingIds: support.map(item => item.panel.id),
+        outlierIds: exceptions.map(item => item.panel.id) });
+      if (!exceptions.length) continue;
+      const other = exceptions[0];
+      issues.push({ category: "toolbar-placement-outlier", severity: "info", componentId: other.panel.id,
+        toolbarId: other.toolbar.id, bodyId: other.body.id, expected: position, actual: other.position,
+        message: `The toolbar in "${componentName(other.panel)}" is ${other.position} its ${body.type}. In ${support.length} of ${group.length} sibling panels it is ${position}. Check whether the difference is intentional.` });
+    }
+
+    // Only explicit control relationships establish which table a control
+    // operates on. A search or pager controlling multiple targets is ambiguous.
+    const targets = new Map();
+    for (const relation of model.relations) {
+      if (relation.type !== "controls" || !relation.evidence.includes("aria-controls")) continue;
+      const source = nodes.get(relation.from);
+      const control = source.type === "search-input" || isPager(source) ? source : ancestor(source, isPager);
+      if (!control) continue;
+      if (!targets.has(control)) targets.set(control, new Set());
+      targets.get(control).add(nodes.get(relation.to));
+    }
+    const unlinked = new Set(), pagerCounts = new Map();
+    for (const pager of model.nodes.filter(isPager)) {
+      if (!targets.has(pager)) unlinked.add(ancestor(pager, isPanel));
+      for (const table of targets.get(pager) || []) {
+        pagerCounts.set(table, (pagerCounts.get(table) || 0) + 1);
+      }
+    }
+    for (const [control, linked] of targets) {
+      const [table] = linked;
+      if (linked.size !== 1 || !isTable(table)) continue;
+      const panel = ancestor(table, isPanel);
+      if (control.type === "search-input") {
+        if (!panel || ancestor(control, p => p === panel)) continue;
+        const a = control.rect, b = panel.rect;
+        if (a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom) continue;
+        issues.push({ category: "detached-table-search", severity: "info", componentId: control.id,
+          tableId: table.id, panelId: panel.id,
+          message: `The search field "${componentName(control)}" sits outside the panel containing "${componentName(table)}". Check that the search scope is clear.` });
+      } else if (placement(control.rect, table.rect) === "above") {
+        if (pagerCounts.get(table) !== 1 || unlinked.has(panel)) continue;
+        issues.push({ category: "pagination-before-table", severity: "info", componentId: control.id,
+          tableId: table.id,
+          message: `Pagination for "${componentName(table)}" appears only above it. Check whether readers need page controls after the last row.` });
+      }
+    }
+
+    const actions = model.nodes.filter(node => node.type === "button" && node.purpose === "primary-action");
+    for (const group of Map.groupBy(actions, node => node.parentId).values()) {
+      if (group.length < 3) continue;
+      const dialog = ancestor(group[0], p => p.type === "dialog");
+      if (!dialog) continue;
+      const row = group.slice().sort((a, b) => a.rect.left - b.rect.left);
+      const center = node => (node.rect.top + node.rect.bottom) / 2;
+      if (row.some((node, i) => Math.abs(center(node) - center(row[0])) > 8 ||
+          (i && node.rect.left < row[i - 1].rect.right))) continue;
+      issues.push({ category: "competing-primary-actions", severity: "info", componentId: dialog.id,
+        buttonIds: row.map(node => node.id),
+        message: `The dialog "${componentName(dialog)}" presents ${row.length} primary actions in one row. Check which action should stand out.` });
+    }
+    return { patterns, issues };
   }
 
   // ─── Chart Detection ─────────────────────────────────────
@@ -856,7 +2130,7 @@
 
       if (score >= 3) {
         charts.push({
-          selector: getSelector(svg),
+          el: svg, selector: getSelector(svg),
           rect: roundRect(rect),
           textCount: textEls.length,
           shapeCount: shapes.length,
@@ -936,7 +2210,7 @@
       const required = isLarge ? 3 : 4.5;
       if (ratio < required) {
         issues.push({
-          selector: item.selector, tag: item.tag,
+          selector: item.selector, tag: item.tag, uxlyId: getUxlyId(item.el),
           fontSize: item.styles.fontSize, fontWeight: item.styles.fontWeight,
           fgColor: `rgb(${Math.round(fg.r)}, ${Math.round(fg.g)}, ${Math.round(fg.b)})`,
           cssFgColor: item.styles.color,
@@ -1025,7 +2299,7 @@
         if (gap > 0 && gap < 8) {
           // Skip vertically stacked links/items inside nav or sidebar — small vertical gaps are expected
           const isVerticalGap = vGap > 0 && vGap >= hGap;
-          const inNav = a.el.closest("nav, aside, [role=navigation], [role=complementary]");
+          const inNav = page.context(a.el, ["navigation", "pagination", "sidebar"]);
           if (isVerticalGap && inNav) continue;
 
           tooCrowded.push({
@@ -1230,6 +2504,26 @@
   // ─── Analysis: Text Truncation ────────────────────────────
 
   function analyzeTextTruncation(elements) {
+    function clampedLines(item) {
+      const style = getComputedStyle(item.el);
+      const standard = parseInt(style.lineClamp, 10);
+      const lines = standard || parseInt(style.webkitLineClamp, 10);
+      if (!(lines > 0) || style.writingMode !== "horizontal-tb") return false;
+      // Chromium computes a clamped -webkit-box as flow-root and its
+      // inline counterpart as inline-block. The property alone does nothing.
+      if (!standard && (style.webkitBoxOrient !== "vertical" ||
+          !["flow-root", "inline-block", "-webkit-box", "-webkit-inline-box"].includes(style.display))) return false;
+
+      // A smaller fixed height can cut off text before the ellipsis.
+      // Range rectangles include the lines hidden by the clamp.
+      const rects = directTextRects(item.el);
+      if (rects.length <= lines) return false;
+      const top = rects[0].top;
+      const lineHeight = parseFloat(style.lineHeight) || rects.find(r => r.top > top + 1)?.top - top;
+      const height = item.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+      return Math.abs(height - lines * lineHeight) <= 1 && rects.some(r => r.top - top >= height - 1);
+    }
+
     const issues = [];
     for (const item of elements) {
       if (!hasDirectText(item.el)) continue;
@@ -1245,9 +2539,10 @@
       const vClipped = item.scrollHeight > item.clientHeight + 1;
       if (!hClipped && !vClipped) continue;
 
+      const ellipsis = vClipped ? !hClipped && clampedLines(item) : s.textOverflow === "ellipsis";
       issues.push({
         selector: item.selector, tag: item.tag,
-        type: s.textOverflow === "ellipsis" ? "ellipsis" : "clipped",
+        type: ellipsis ? "ellipsis" : "clipped",
         scrollWidth: item.scrollWidth, clientWidth: item.clientWidth,
         scrollHeight: item.scrollHeight, clientHeight: item.clientHeight,
       });
@@ -1588,6 +2883,33 @@
       return Math.max(...values) - Math.min(...values);
     }
 
+    // A segmented control rounds its four outer corners, never the seams.
+    function sharesRoundedOutline(nodes, rects, styles) {
+      if (!nodes.every(node => node.parentElement === nodes[0].parentElement &&
+        node.matches("button, a[href], [role=button], [role=radio], [role=tab]"))) return false;
+      const horizontal = range(rects.map(rect => rect.top)) <= 0.5;
+      const [start, end, near, far] = horizontal
+        ? ["left", "right", "top", "bottom"] : ["top", "bottom", "left", "right"];
+      const order = rects.map((_, i) => i).sort((a, b) => rects[a][start] - rects[b][start]);
+      const radius = styles[order[0]].borderTopLeftRadius;
+      if (radius === "0px") return false;
+      return order.every((index, i) => {
+        const rect = rects[index];
+        if (Math.abs(rect[near] - rects[0][near]) > 0.5 || Math.abs(rect[far] - rects[0][far]) > 0.5) return false;
+        // Adjacent borders may overlap by one CSS pixel.
+        if (i) {
+          const gap = rect[start] - rects[order[i - 1]][end];
+          if (gap < -1 || gap > 0) return false;
+        }
+        const leading = i === 0 ? radius : "0px";
+        const trailing = i === order.length - 1 ? radius : "0px";
+        const style = styles[index];
+        return style.borderTopLeftRadius === leading && style.borderBottomRightRadius === trailing &&
+          style.borderTopRightRadius === (horizontal ? trailing : leading) &&
+          style.borderBottomLeftRadius === (horizontal ? leading : trailing);
+      });
+    }
+
     function describeDifferences(nodes, pathLabel, reasons) {
       if (nodes.length < 3) return;
       const styles = nodes.map((node) => getComputedStyle(node));
@@ -1632,7 +2954,7 @@
       }
 
       const radii = new Set(styles.map((style) => style.borderRadius));
-      if (radii.size > 1) {
+      if (radii.size > 1 && !sharesRoundedOutline(nodes, rects, styles)) {
         const numericRadii = styles.map((style) => numeric(style, "borderRadius"));
         if (range(numericRadii) > 2 || [...radii].some((value) => value.includes("%"))) {
           reasons.add(`${pathLabel} corner radii differ`);
@@ -1693,7 +3015,8 @@
 
   function analyzeBreadcrumbConsistency() {
     const issues = [];
-    for (const nav of document.querySelectorAll("nav")) {
+    for (const [nav, node] of page.byElement) {
+      if (node.type !== "navigation") continue;
       const links = Array.from(nav.children).filter((child) => child.tagName === "A");
       if (links.length < 3) continue;
 
@@ -1868,7 +3191,7 @@
       if (hasExplicitName(el)) continue;
 
       issues.push({
-        selector: item.selector, tag: item.tag,
+        selector: item.selector, tag: item.tag, uxlyId: getUxlyId(el),
         type: el.type || item.tag,
       });
     }
@@ -1877,148 +3200,53 @@
 
   // ─── Analysis: Nested Panels ─────────────────────────────
 
-  function analyzeNestedPanels(elements) {
-    const LAYOUT_TAGS = new Set(["header", "footer", "nav", "aside", "main", "section", "article"]);
-    const LAYOUT_ROLES = new Set(["banner", "main", "contentinfo", "navigation", "complementary", "region"]);
+  function componentName(node) {
+    return node.name || node.visualType + " at (" + node.rect.left + ", " + node.rect.top + ")";
+  }
 
-    // Find elements that look like panels/cards: have visible background or border,
-    // reasonable size, and are containers (not inline text)
-    function isPanel(item) {
-      const s = item.styles;
-      const hasBg = !isTransparent(s.backgroundColor);
-      const hasBorder = s.borderTopWidth && parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== "none";
-      const hasShadow = s.boxShadow && s.boxShadow !== "none";
-      if (!hasBg && !hasBorder && !hasShadow) return false;
-      // Must be at least 50x50 to be a "panel"
-      if (item.rect.width < 50 || item.rect.height < 50) return false;
-      // Skip inline text elements
-      if (["span", "a", "button", "input", "select", "textarea", "label"].includes(item.tag)) return false;
-      // Skip table elements — thead/th/td with backgrounds are standard table styling, not panels
-      if (["table", "thead", "tbody", "tfoot", "tr", "th", "td"].includes(item.tag)) return false;
-      // Skip image/media placeholder elements — they have background color but no text content
-      // These are common in product cards, hero sections, etc.
-      if (hasBg && !hasBorder && !hasShadow && !hasDirectText(item.el) && item.el.children.length === 0) return false;
-      return true;
-    }
-
-    function isLayoutElement(item) {
-      if (LAYOUT_TAGS.has(item.tag)) return true;
-      const role = item.el.getAttribute("role");
-      if (role && LAYOUT_ROLES.has(role)) return true;
-      return false;
-    }
-
-    function isAppShellWrapper(item) {
-      // Full-width or near-full-viewport containers are layout wrappers, not visual panels
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      return item.rect.width > vw * 0.9 && item.rect.height > vh * 0.8;
-    }
-
-    function isGridOrFlexContainer(item) {
-      // Grid/flex containers that hold cards are layout wrappers, not visual panels
-      const s = item.styles || getComputedStyle(item.el);
-      const display = s.display;
-      if (display === "grid" || display === "inline-grid" || display === "flex" || display === "inline-flex") return true;
-      // Also check if the element has many direct children that look like cards (>= 3 same-tag children)
-      const children = item.el.children;
-      if (children.length >= 3) {
-        const tags = {};
-        for (const ch of children) { tags[ch.tagName] = (tags[ch.tagName] || 0) + 1; }
-        if (Object.values(tags).some(count => count >= 3)) return true;
-      }
-      return false;
-    }
-
-    function isContentFrame(item) {
-      // Containers that take most of their parent's width are content frames, not visual panels
-      const parent = item.el.parentElement;
-      if (!parent || parent === document.body) return false;
-      const parentRect = parent.getBoundingClientRect();
-      if (parentRect.width === 0) return false;
-      const widthRatio = item.rect.width / parentRect.width;
-      return widthRatio > 0.95;
-    }
-
-    const panels = elements.filter(isPanel);
+  function analyzeNestedPanels(candidates) {
     const issues = [];
-
-    for (const inner of panels) {
-      // Skip layout elements (header, nav, aside, main inside a layout div is normal)
-      if (isLayoutElement(inner)) continue;
-
-      let ancestor = inner.el.parentElement;
-      let depth = 0;
-      while (ancestor && ancestor !== document.body && ancestor !== document.documentElement && depth < 10) {
-        depth++;
-        const ancestorPanel = panels.find((p) => p.el === ancestor);
-        if (ancestorPanel) {
-          // Skip if outer is an app shell wrapper (near-full viewport)
-          if (isAppShellWrapper(ancestorPanel)) break;
-          // Skip if outer is a layout element (standard app structure)
-          if (isLayoutElement(ancestorPanel)) break;
-          // Skip if outer is a grid/flex container holding cards (standard dashboard layout)
-          if (isGridOrFlexContainer(ancestorPanel)) break;
-          // Skip if outer is a content frame (takes most of parent width, just a wrapper)
-          if (isContentFrame(ancestorPanel)) break;
-          // Skip if inner is nearly the same size (just a wrapper)
-          const areaRatio = (inner.rect.width * inner.rect.height) /
-            (ancestorPanel.rect.width * ancestorPanel.rect.height);
-          if (areaRatio < 0.85) {
-            issues.push({
-              innerSelector: inner.selector,
-              outerSelector: ancestorPanel.selector,
-              innerSize: `${inner.rect.width}x${inner.rect.height}`,
-              outerSize: `${ancestorPanel.rect.width}x${ancestorPanel.rect.height}`,
-            });
-          }
-          break;
-        }
-        ancestor = ancestor.parentElement;
-      }
+    // Count distinct visible frames. A layout grid, a shared background or a
+    // nearly coincident layer adds no second frame to the user's view.
+    const framed = n => n.rect.width >= 50 && n.rect.height >= 50 && (n.surface.border || n.surface.shadow);
+    const frames = new Set(candidates.filter(framed));
+    for (const inner of frames) {
+      let outer = page.byId.get(inner.parentId);
+      while (outer && !frames.has(outer)) outer = page.byId.get(outer.parentId);
+      if (!outer || !rectContains(outer.rect, inner.rect)) continue;
+      if (outer.rect.width > innerWidth * 0.9 && outer.rect.height > innerHeight * 0.8) continue;
+      if (rectArea(inner.rect) >= rectArea(outer.rect) * 0.85) continue;
+      const peers = outer.childIds.map(id => page.byId.get(id)).filter(n => frames.has(n));
+      if (peers.length > 1 && peers.some(n => n !== inner &&
+          (Math.abs(n.rect.left - inner.rect.left) < 3 || Math.abs(n.rect.top - inner.rect.top) < 3))) continue;
+      issues.push({
+        uxlyId: inner.id, componentId: inner.id,
+        innerSelector: inner.selector, outerSelector: outer.selector,
+        innerName: componentName(inner), outerName: componentName(outer),
+        innerSize: inner.rect.width + "x" + inner.rect.height,
+        outerSize: outer.rect.width + "x" + outer.rect.height,
+      });
     }
     return issues;
   }
 
   // ─── Analysis: Adjacent Panels ──────────────────────────────
 
-  function analyzeAdjacentPanels(elements) {
-    // Find bordered/shadowed panel-like siblings that are nearly touching
-    const panels = elements.filter(item => {
-      const s = item.styles;
-      const hasBorder = s.borderTopWidth && parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== "none";
-      const hasShadow = s.boxShadow && s.boxShadow !== "none";
-      if (!hasBorder && !hasShadow) return false;
-      if (item.rect.width < 80 || item.rect.height < 30) return false;
-      if (["span", "a", "button", "input", "select", "textarea", "label"].includes(item.tag)) return false;
-      return true;
-    });
-
-    // Group by parent
-    const byParent = new Map();
-    for (const p of panels) {
-      const parent = p.el.parentElement;
-      if (!parent) continue;
-      if (!byParent.has(parent)) byParent.set(parent, []);
-      byParent.get(parent).push(p);
-    }
-
+  function analyzeAdjacentPanels(candidates) {
+    const framed = candidates.filter(n => n.rect.width >= 80 && (n.surface.border || n.surface.shadow));
     const issues = [];
-    for (const [parent, siblings] of byParent) {
-      if (siblings.length < 2) continue;
+    for (const siblings of Map.groupBy(framed, n => n.parentId).values()) {
       siblings.sort((a, b) => a.rect.top - b.rect.top);
-      for (let i = 0; i < siblings.length - 1; i++) {
-        const a = siblings[i], b = siblings[i + 1];
-        const gap = b.rect.top - a.rect.bottom;
-        if (Math.min(a.rect.right, b.rect.right) <= Math.max(a.rect.left, b.rect.left)) continue;
-        // A shared divider between flush rows is not a pair of panel borders.
-        if (gap === 0 && !parseFloat(getComputedStyle(a.el).borderBottomWidth) &&
-            a.styles.boxShadow === "none" && b.styles.boxShadow === "none") continue;
-        if (gap >= 0 && gap < 4) {
-          issues.push({
-            selectorA: a.selector, selectorB: b.selector,
-            gap: Math.round(gap),
-          });
+      for (let i = 0; i < siblings.length; i++) {
+        const a = siblings[i];
+        for (let j = i + 1; j < siblings.length; j++) {
+          const b = siblings[j], gap = b.rect.top - a.rect.bottom;
+          if (gap >= 4) break;
+          if (gap < 0 || Math.min(a.rect.right, b.rect.right) <= Math.max(a.rect.left, b.rect.left)) continue;
+          // A shared divider between flush rows is not a pair of panel borders.
+          if (!gap && !a.surface.bottomBorder && !a.surface.shadow && !b.surface.shadow) continue;
+          issues.push({ uxlyId: a.id, componentId: a.id, selectorA: a.selector, selectorB: b.selector,
+            nameA: componentName(a), nameB: componentName(b), gap });
         }
       }
     }
@@ -2033,11 +3261,10 @@
     const MIN_PANEL_SIZE = 80;
 
     for (const item of elements) {
-      const br = item.styles.borderRadius;
+      const br = item.surface.radius;
       if (!br || br === "0px") continue;
       // Only care about sizable containers
       if (item.rect.width < MIN_PANEL_SIZE || item.rect.height < MIN_PANEL_SIZE) continue;
-      if (["span", "a", "button", "input", "select", "textarea", "label", "img"].includes(item.tag)) continue;
 
       // Parse the radius — normalize pill values
       let normalized = br;
@@ -3036,10 +4263,11 @@
   function generateFindings(peers, elements, analyses, elementToComponent) {
     const findings = [];
     // Map selector labels to uxlyIds for post-processing
-    const selectorToUxlyId = {};
+    const selectorToUxlyId = new Map();
     for (const item of elements) {
       const eid = getUxlyId(item.el);
-      if (eid) selectorToUxlyId[item.selector] = eid;
+      // Display selectors may repeat. Never attribute all matches to the last one.
+      if (eid) selectorToUxlyId.set(item.selector, selectorToUxlyId.has(item.selector) ? null : eid);
     }
 
     const EXPECTED_VARIANTS = {
@@ -3319,7 +4547,7 @@
             }
           }
         }
-        findings.push({ severity: "error", category: "low-contrast",
+        findings.push({ severity: "error", category: "low-contrast", uxlyId: c.uxlyId,
           message: `"${c.selector}" has contrast ratio ${c.ratio}:1 (requires ${c.required}:1 for ${c.isLarge ? "large" : "normal"} text). Foreground: ${c.fgColor}, background: ${c.bgColor}.${suggestion || " Increase the contrast to meet WCAG AA."}` });
       }
       if (count > 5) {
@@ -3433,8 +4661,11 @@
     const clipped = truncation.filter((t) => t.type === "clipped");
 
     for (const t of clipped.slice(0, 5)) {
+      const vertical = t.scrollHeight > t.clientHeight + 1;
+      const needed = vertical ? t.scrollHeight : t.scrollWidth;
+      const available = vertical ? t.clientHeight : t.clientWidth;
       findings.push({ severity: "warn", category: "text-clipped",
-        message: `"${t.selector}" has text silently clipped without ellipsis (overflow:hidden). Content is ${t.scrollWidth}px wide but container is ${t.clientWidth}px. Add text-overflow:ellipsis or increase container size.` });
+        message: `"${t.selector}" has text silently clipped without ellipsis. Content is ${needed}px ${vertical ? "high" : "wide"} but the container is ${available}px. Allow more space or show an ellipsis.` });
     }
     if (clipped.length > 5) {
       findings.push({ severity: "warn", category: "text-clipped",
@@ -3442,7 +4673,7 @@
     }
     if (ellipsis.length > 3) {
       findings.push({ severity: "info", category: "text-truncated",
-        message: `${ellipsis.length} elements are showing ellipsis (text-overflow). Verify the truncated content isn't critical information.` });
+        message: `${ellipsis.length} elements show an ellipsis. Verify the truncated content isn't critical information.` });
     }
 
     // ── Z-Index Issues ──
@@ -3512,7 +4743,7 @@
     const labels = analyses.labels;
     if (labels.length > 0) {
       for (const l of labels.slice(0, 5)) {
-        findings.push({ severity: "error", category: "missing-label",
+        findings.push({ severity: "error", category: "missing-label", uxlyId: l.uxlyId,
           message: `"${l.selector}" (${l.type}) has no visible label, aria-label, aria-labelledby, or title. Screen readers and users cannot identify this field. Add a <label> or aria-label.` });
       }
       if (labels.length > 5) {
@@ -3539,8 +4770,8 @@
     if (nestedPanels.length > 0) {
       const shown = nestedPanels.slice(0, 5);
       for (const p of shown) {
-        findings.push({ severity: "warn", category: "nested-panel",
-          message: `"${p.innerSelector}" (${p.innerSize}) is a bordered/shadowed panel nested inside "${p.outerSelector}" (${p.outerSize}). Panel-in-panel creates visual clutter — consider flattening the hierarchy or removing the inner container's border/background.` });
+        findings.push({ severity: "warn", category: "nested-panel", uxlyId: p.uxlyId,
+          message: `"${p.innerName}" (${p.innerSize}) has a separate frame inside "${p.outerName}" (${p.outerSize}). Consider removing the inner frame to clarify the grouping.` });
       }
       if (nestedPanels.length > 5) {
         findings.push({ severity: "warn", category: "nested-panel",
@@ -3551,8 +4782,8 @@
     // ── Adjacent Panels ──
     const adjacentPanels = analyses.adjacentPanels;
     for (const p of adjacentPanels.slice(0, 5)) {
-      findings.push({ severity: "warn", category: "adjacent-panels",
-        message: `"${p.selectorA}" and "${p.selectorB}" are only ${p.gap}px apart. Bordered panels stacked this close create visual tension — add at least 8px spacing between them.` });
+      findings.push({ severity: "warn", category: "adjacent-panels", uxlyId: p.uxlyId,
+        message: `"${p.nameA}" and "${p.nameB}" are only ${p.gap}px apart. Bordered panels stacked this close create visual tension — add at least 8px spacing between them.` });
     }
     if (adjacentPanels.length > 5) {
       findings.push({ severity: "warn", category: "adjacent-panels",
@@ -3648,7 +4879,7 @@
       }
     }
 
-    findings.push(...analyses.visualHierarchy.issues, ...analyses.responsive.issues);
+    findings.push(...analyses.visualHierarchy.issues, ...analyses.responsive.issues, ...analyses.structure.issues);
     appendInteractionFindings(findings, analyses.interactionClarity.issues);
 
     // Sort: errors first, then warns, then info
@@ -3657,12 +4888,12 @@
 
     // Tag findings with componentId by extracting selector from message
     for (const f of findings) {
-      if (f.uxlyId) f.componentId = elementToComponent[f.uxlyId];
+      if (f.uxlyId) f.componentId ??= elementToComponent[f.uxlyId];
       if (f.componentId || f.uxlyId) continue;
       // Messages reference selectors as "selector" (quoted)
       const m = f.message.match(/^"([^"]+)"/);
       if (m) {
-        const eid = selectorToUxlyId[m[1]];
+        const eid = selectorToUxlyId.get(m[1]);
         if (eid && elementToComponent[eid]) {
           f.componentId = elementToComponent[eid];
         }
@@ -3758,32 +4989,15 @@
   // Decorative mockups need no internal style review. Keep the full set for
   // hit testing and accessibility, including focusable controls and overlays.
   const contentElements = elements.filter(item => !item.el.closest('[inert], [aria-hidden="true"]'));
-  const { report: consistency, peers } = analyzeConsistency(contentElements);
-  const visualUnits = detectVisualUnits(elements);
   const detectedCharts = detectCharts();
-
-  // Add detected charts as visual units (they're SVGs, so not in the element pipeline)
-  for (const chart of detectedCharts) {
-    visualUnits.push({
-      type: "chart",
-      rect: chart.rect,
-      memberCount: chart.shapeCount,
-      selector: chart.selector,
-      members: [{ tag: "svg", selector: chart.selector, rect: chart.rect }],
-    });
-  }
 
   const unverifiedContrast = [];
   const contrastCoverage = { maskedElements: 0, pairedElements: 0, fallbackElements: 0 };
-  const analyses = {
-    frequencies: measureFrequencies(contentElements),
-    visualHierarchy: analyzeVisualHierarchy(contentElements),
-    interactionClarity: analyzeInteractionClarity(contentElements),
+  const baseAnalyses = {
     responsive: analyzeResponsiveLayout(contentElements),
     spacing: analyzeSpacing(elements),
     contrast: analyzeContrast(elements, unverifiedContrast, contrastCoverage),
     unverifiedContrast,
-    tapTargets: analyzeTapTargets(elements),
     alignment: analyzeSiblingAlignment(elements),
     gaps: analyzeRepeatedItemGaps(elements),
     truncation: analyzeTextTruncation(elements),
@@ -3791,77 +5005,71 @@
     sectionSpacing: analyzeSectionSpacing(elements),
     icons: analyzeIconConsistency(),
     repeatedComponents: analyzeRepeatedComponents(contentElements),
-    breadcrumbs: analyzeBreadcrumbConsistency(),
     nestedScroll: analyzeNestedScrolling(elements),
     labels: analyzeFormLabels(elements),
     crampedPadding: analyzeCrampedPadding(contentElements),
-    nestedPanels: analyzeNestedPanels(elements),
-    adjacentPanels: analyzeAdjacentPanels(elements),
-    roundedBorderSprawl: analyzeRoundedBorderSprawl(elements),
     palette: analyzePalette(elements),
-    charts: detectedCharts,
+    charts: detectedCharts.map(({ el, ...chart }) => chart),
   };
 
-  // Build element → component mapping (smallest containing component wins)
-  // Flatten all units (including nested children) sorted smallest-first
-  const allFlatUnits = [];
-  (function flattenUnits(units) {
-    for (const u of units) {
-      if (u.children) flattenUnits(u.children);
-      allFlatUnits.push(u);
+  let page;
+  function analyzeRegions(paint) {
+    // A carousel or consent flow can replace controls between the normal
+    // image and the text masks. Detached nodes no longer have live parents.
+    const active = paint ? contentElements.filter(item => item.el.isConnected) : contentElements;
+    // A modal can make an entire application inert while its columns
+    // remain visible. Use the rendered geometry for the layout only.
+    const layoutItems = elements.filter(item => item.el.isConnected && item.rect.right > 0 &&
+      item.rect.left < innerWidth && item.rect.top < innerHeight && item.rect.bottom > 0);
+    page = buildPageModel(active, detectedCharts.filter(item => item.el.isConnected), layoutItems, paint);
+    const { model: pageModel, visualUnits, elementToComponent } = page;
+    const { report: consistency, peers } = analyzeConsistency(active);
+    const analyses = {
+      ...baseAnalyses,
+      tapTargets: analyzeTapTargets(elements),
+      structure: analyzePageStructure(pageModel),
+      frequencies: measureFrequencies(active),
+      visualHierarchy: analyzeVisualHierarchy(active),
+      interactionClarity: analyzeInteractionClarity(active),
+      breadcrumbs: analyzeBreadcrumbConsistency(),
+      nestedPanels: analyzeNestedPanels(page.panels),
+      adjacentPanels: analyzeAdjacentPanels(page.panels),
+      roundedBorderSprawl: analyzeRoundedBorderSprawl(page.panels),
+    };
+    const findings = generateFindings(peers, elements, analyses, elementToComponent);
+    const scoring = computeScore(findings, analyses);
+
+    const result = {
+      url: location.href,
+      title: document.title,
+      timestamp: new Date().toISOString(),
+      score: scoring.score,
+      scoring,
+      contrastMethod: "dom-composited",
+      contrastCoverage: { ...contrastCoverage, unverifiedElements: unverifiedContrast.length },
+      totalElementsAnalyzed: elements.length,
+      findings,
+      consistency,
+      analyses,
+      pageModel,
+      visualUnits,
+      summary: {
+        componentCounts: {},
+        findingCounts: { error: 0, warn: 0, info: 0 },
+      },
+    };
+
+    for (const u of pageModel.nodes) {
+      if (u.id === pageModel.rootId) continue;
+      result.summary.componentCounts[u.type] = (result.summary.componentCounts[u.type] || 0) + 1;
     }
-  })(visualUnits);
-  allFlatUnits.sort((a, b) => rectArea(a.rect) - rectArea(b.rect));
-
-  // Map each element's uxlyId to its smallest containing component's uxlyId
-  const elementToComponent = {};
-  for (const item of elements) {
-    const elId = getUxlyId(item.el);
-    if (!elId) continue;
-    for (const u of allFlatUnits) {
-      if (u.outerElement && u.outerElement.contains(item.el)) {
-        elementToComponent[elId] = u.uxlyId;
-        break;
-      }
+    for (const f of findings) {
+      result.summary.findingCounts[f.severity]++;
     }
+    return result;
   }
 
-  const findings = generateFindings(peers, elements, analyses, elementToComponent);
-  const scoring = computeScore(findings, analyses);
-
-  const result = {
-    url: location.href,
-    title: document.title,
-    timestamp: new Date().toISOString(),
-    score: scoring.score,
-    scoring,
-    contrastMethod: "dom-composited",
-    contrastCoverage: { ...contrastCoverage, unverifiedElements: unverifiedContrast.length },
-    totalElementsAnalyzed: elements.length,
-    findings,
-    consistency,
-    analyses,
-    visualUnits: visualUnits.map(function serializeUnit(u) {
-      return {
-        type: u.type, rect: u.rect,
-        memberCount: u.memberCount, ownMemberCount: u.ownMemberCount ?? u.memberCount,
-        selector: u.selector, uxlyId: u.uxlyId,
-        members: u.members,
-        children: (u.children || []).map(serializeUnit),
-      };
-    }),
-    summary: {
-      componentCounts: {},
-      findingCounts: { error: 0, warn: 0, info: 0 },
-    },
-  };
-
-  for (const u of visualUnits) {
-    result.summary.componentCounts[u.type] = (result.summary.componentCounts[u.type] || 0) + 1;
-  }
-  for (const f of findings) {
-    result.summary.findingCounts[f.severity]++;
-  }
+  let result = analyzeRegions();
 
   // When loaded via script tag, expose result globally for test pages
   if (typeof window !== 'undefined') window.uxlyResult = result;
@@ -3954,7 +5162,7 @@
       window.uxlyRestoreText();
       let removedIds = 0;
       if (removeElementIds) {
-        for (const el of _uxlyAssignedElements) {
+        for (const el of _uxlyAssignedElements.keys()) {
           if (!el.isConnected || !el.hasAttribute("data-uxly-id")) continue;
           el.removeAttribute("data-uxly-id");
           removedIds++;
@@ -3964,17 +5172,18 @@
     };
 
     async function screenshotCanvas(dataUrl) {
-      const img = new Image();
-      await new Promise((resolve, reject) => {
-        img.onload = resolve;
-        img.onerror = reject;
-        img.src = dataUrl;
-      });
+      // Decode the captured bytes locally. Loading an <img> data URL can
+      // fail on pages that restrict the allowed sources of page images.
+      const payload = dataUrl.slice(dataUrl.indexOf(",") + 1);
+      const data = Uint8Array.fromBase64 ? Uint8Array.fromBase64(payload) :
+        Uint8Array.from(atob(payload), ch => ch.charCodeAt(0));
+      const img = await createImageBitmap(new Blob([data], { type: "image/png" }));
       const canvas = document.createElement('canvas');
       canvas.width = img.width;
       canvas.height = img.height;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       ctx.drawImage(img, 0, 0);
+      img.close();
       return { canvas, ctx, pixels: ctx.getImageData(0, 0, canvas.width, canvas.height).data };
     }
 
@@ -4033,7 +5242,7 @@
             (peer.tag === "a" && first.el.href === el.href) || !sameRendering(crop(first), crop(peer))) continue;
         const uxlyId = getUxlyId(first.el);
         issues.push({ category: "indistinguishable-choices", severity: "warn", selector: first.selector,
-          uxlyId, componentId: elementToComponent[uxlyId], rect: first.rect, peerSelector: peer.selector,
+          uxlyId, componentId: page.elementToComponent[uxlyId], rect: first.rect, peerSelector: peer.selector,
           peerUxlyId: getUxlyId(el), peerRect: peer.rect,
           message: `Different labels on "${first.selector}" at (${first.rect.left}, ${first.rect.top}) and "${peer.selector}" at (${peer.rect.left}, ${peer.rect.top}) render identically after truncation. Keep the distinguishing text visible or allow wrapping.` });
       }
@@ -4055,6 +5264,10 @@
 
       const vw = window.innerWidth;
       const vh = window.innerHeight;
+      // Resolve visual boundaries before scoring and attaching findings.
+      const rails = detectPaintedRails(clean, vw, vh);
+      const panels = paintedPanels(clean, vw, vh, normal);
+      if (rails.length || panels.length) result = analyzeRegions({ rails, panels });
       const scaleX = clean.canvas.width / vw;
       const scaleY = clean.canvas.height / vh;
 
@@ -4173,7 +5386,7 @@
 
         if (ratio < required) {
           newContrast.push({
-            selector: item.selector, tag: item.tag,
+            selector: item.selector, tag: item.tag, uxlyId: getUxlyId(item.el),
             fontSize: item.styles.fontSize, fontWeight: item.styles.fontWeight,
             fgColor: `rgb(${Math.round(fg.r)}, ${Math.round(fg.g)}, ${Math.round(fg.b)})`,
             cssFgColor: item.styles.color,
@@ -4216,7 +5429,7 @@
           }
         }
         refinedFindings.push({
-          severity: "error", category: "low-contrast",
+          severity: "error", category: "low-contrast", uxlyId: c.uxlyId, componentId: page.elementToComponent[c.uxlyId],
           message: `"${c.selector}" has contrast ratio ${c.ratio}:1 (requires ${c.required}:1 for ${c.isLarge ? "large" : "normal"} text). Foreground: ${c.fgColor}, background: ${c.bgColor} (${c.bgSource}).${suggestion || " Increase the contrast to meet WCAG AA."}`,
         });
       }

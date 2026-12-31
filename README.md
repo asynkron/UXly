@@ -35,6 +35,124 @@ written only to stdout. Operational errors go to stderr. The result includes
 coverage, viewport, and elapsed time. Exit code `1` means a requested `--fail-on`
 threshold was reached. Operational and usage failures return `2`.
 
+### Inspect the page structure
+
+```bash
+uxly analyze http://localhost:5173/customers --structure --output .uxly/customers.json
+```
+
+`--structure` prints up to 120 components per viewport. Every JSON report
+includes the full `pageModel`, even with `--no-screenshots`. For example,
+a customer screen might contain this branch.
+
+```text
+[11] main-content (high)
+  [12] panel “Customers” (high)
+    [13] panel-header “Customers” (high)
+      [14] heading “Customers” (title, high)
+    [15] toolbar (actions, high)
+      [16] label “Search” (labels [17], high)
+      [17] search-input “Search” (search, controls [20], high)
+      [18] button “Create” (primary-action, high)
+    [20] table (data, high)
+```
+
+The model describes the visible interface. A sidebar can consist of a fixed
+background, a scrolling menu and buttons on another layer. UXly groups them
+by their position, shared edges and continuous color. A wide announcement
+at the top of the screen stays a top bar even when marked up as an `aside`.
+Aligned icon buttons can form a toolbar without a dedicated container.
+
+On dashboards, repeated surfaces with a short caption above a larger number
+can become cards with `purpose: "metric"`. UXly also recognizes compact
+counters with a second, less prominent count. The caption names the card.
+A search field, filters and actions can form one toolbar above a table,
+including a two-line filter form on a narrow screen. A form used to edit a
+single table cell can disappear from the visual hierarchy while the field
+retains its name. Named forms and explicit references stay in the model.
+
+With screenshots enabled, UXly scans the text-free viewport image for long
+vertical boundaries and connected areas of similar color. A painted area
+around a heading and controls can become a panel even when a pseudo-element
+draws it. Aligned panels with similar dimensions and content can form a row
+of cards. These are heuristics. Gradients, images, occlusion and low contrast
+can obscure boundaries. Outside the capture and with `--no-screenshots`,
+UXly uses measured boxes, computed styles and grouping cues.
+
+Browser semantics supply hints about control behavior, names and explicit
+relationships. Existing groups provide a fallback for overflowing content.
+A search box can control a table in another panel without moving into it.
+
+The version 1 model is a flat index with two kinds of connections.
+
+- `rootId` selects the page in `nodes`. Follow `parentId` and `childIds` for
+  visual containment, ordered by top and left position. IDs are local to one
+  capture and viewport. A region assembled from multiple layers or pixels
+  can have a `visual-*` ID, an empty selector and no element-level `layout`.
+- `relations` link `from` and `to` IDs. A label `labels` a control, a description
+  `describes` it, a control `controls` its explicit ARIA targets, and a field
+  with a `form` attribute `belongs-to` that form. Each edge cites its source.
+  Only rendered endpoints appear in the graph.
+
+Each node separates `type`, `visualType` and `purpose`. A section can look
+like a panel. A button can be a primary action. `confidence` refers to
+the inferred type. `evidence` lists the signals. The structure view and
+cross-page comparison use the visible panel or card role for generic sections.
+They also recognize a search field that opens a search dialog, navigation
+that forms a masthead and a bottom notice that leaves the page visible.
+Inert areas can contribute to the layout while their controls are inactive.
+Purpose can be inferred,
+for example from a filled button with a primary class or variant.
+
+`rect` uses viewport CSS pixels. HTML nodes include computed `layout` information
+and padding in top, right, bottom, left order. `extendsParent` marks bounds that
+exceed the parent. `previousSibling` measures gaps and overlapping area against
+the preceding modeled sibling. Overlap alone cannot establish click interception.
+Names can include headings, button text and referenced labels, capped at 120
+characters. The model skips field values and editable text. Treat reports
+from signed-in pages as private.
+
+UXly uses the model for panel detection, link and heading context, finding
+ownership and four structural checks. Inspect `analyses.structure.patterns`
+and `analyses.structure.issues` for the underlying IDs and measurements.
+These checks are advisory. They leave the score and failure thresholds unchanged.
+
+| Category | Signal |
+|---|---|
+| `toolbar-placement-outlier` | One panel places its toolbar on the opposite side of the content from at least three comparable siblings |
+| `pagination-before-table` | The only detected pager for a table sits above it |
+| `detached-table-search` | A search field sits wholly outside the panel containing its table |
+| `competing-primary-actions` | Three or more primary buttons share an action row in a dialog |
+
+The search and pagination checks require an unambiguous `aria-controls`
+connection. UXly does not activate controls to guess what they do.
+
+### Learn conventions across pages
+
+Save reports for different pages of the same application at the same
+viewport. Compare them offline without launching a browser.
+
+```bash
+for page in customers orders invoices deliveries; do
+  uxly analyze "http://localhost:5173/$page" --output ".uxly/site/$page.json"
+done
+uxly compare .uxly/site/*.json --json
+```
+
+The comparison matches a unique header, footer, sidebar, panel, card, toolbar
+or dialog in the same parent context. It compares component roles and their
+rendered order while ignoring wording, capture IDs and repeated row counts.
+A convention needs at least three distinct URLs and 75% agreement among
+comparable pages. Repeated captures of a URL get one vote. Ambiguous regions
+and conflicting repeats are excluded.
+
+`patterns` gives the expected roles, support and sample size. A missing
+secondary component or a toolbar moving across the content can produce an
+informational `component-structure-drift` finding with the affected URL,
+component ID and reference pages. The command accepts single-viewport reports
+from one origin or local directory. Width, height and mobile mode must match.
+There is no persistent training state.
+
 ### Compare viewport sizes
 
 ```bash
@@ -261,6 +379,9 @@ The JSON result includes these fields.
 - **`contrastCoverage`** — counts of pixel pairs, fallback estimates and unverified elements. Masked elements are a subset of pixel pairs.
 - **`findings`** — array of `{ severity, category, message }` objects
 - **`analyses`** — raw data from each analysis pass (consistency, contrast, palette, tap targets, etc.)
+- **`pageModel`** — versioned component tree, geometry and explicit relationships
+- **`visualUnits`** — nested view of the same components with up to 20 sample members per unit
+- **`summary.componentCounts`** — counts by type across all levels, excluding the synthetic page root
 
 Use `--json` for the report on stdout or `--output <path>` to save it to a file.
 
@@ -334,6 +455,57 @@ pages. Localized titles may need review. Inspect captures for consent dialogs,
 experiments or loading states before interpreting a change. Counts can vary,
 and even well-designed pages can contain real issues. Use the offline cases
 to verify a proposed rule change.
+
+### Visual model field test
+
+The optional field test covers 140 public URLs in 14 groups. Each URL gets
+two separate Chromium contexts at 1440 × 900 and 390 × 844. Both use the
+same browser user agent. Start with a few sites or a group.
+
+```bash
+npm run test:model-sites -- --list
+npm run test:model-sites -- docs svt openstreetmap
+npm run test:model-sites
+npm run test:model-sites -- --score "$capture_directory"
+```
+
+The separate framework suite covers 25 public examples and documentation
+pages. It includes shadcn/ui dashboards, navigation, login and tasks, Tailwind,
+Flowbite, daisyUI, Bootstrap, Tabler, Mantine, Radix, Material UI, Ant Design,
+PrimeVue, Vuetify and Chakra UI. Run the entire suite or select examples by ID.
+
+```bash
+npm run test:model-sites -- --frameworks
+npm run test:model-sites -- --frameworks shadcn-dashboard flowbite-users
+```
+
+Set `capture_directory` to the directory printed by the capture command. Scoring reads
+saved files offline. The runner saves the actual viewport PNG used by the
+analyzer, the JSON report and a summary of all attempts. It checks component
+IDs, tree structure, bounds, counts, links and finding targets. Invalid models
+and analysis failures fail the run. Unavailable pages and suspected blocks
+are recorded separately. Check the images for challenges that returned HTTP 200.
+
+Review the screenshots before opening the reports. Each line in `review.tsv`
+has seven tab-separated fields, plus two before Notes in the framework suite.
+
+| Field | What to record |
+|---|---|
+| Capture | Keep the generated filename stem. |
+| State | Use `page`, `banner`, `overlay` or `login`. Use `gate` for blocks or wrong pages and `partial` for broken or incomplete views. |
+| Sidebars | Count distinct visible side rails. Exclude gutters, advertisements and peer cards. |
+| Search | Mark a visible search field, including field-shaped openers. Exclude lone icons. |
+| Header | Mark a site-wide masthead or navigation strip. The scorer looks for a bar at least 55% wide starting within the upper 40% of the view. |
+| Dialog | Mark a visible modal or blocking sheet. Exclude notices that leave the page usable. |
+| Metrics (frameworks) | Count fully visible numeric summary cards. Exclude clipped cards and individual values inside a chart. |
+| Table toolbar (frameworks) | Mark a row of filters or actions directly above a visible table. |
+| Notes | Optionally describe an ambiguity. |
+
+Use `1` for present and `0` for absent in the yes/no checks. Use `?`
+for any unclear component, including one hidden by an overlay. Scoring skips
+unclear labels, empty states, blocks and partial views. It reports exact
+matches for positive examples separately from false positives. A site can
+change its layout or consent flow between runs. Label each new capture.
 
 ### Challenge pages
 

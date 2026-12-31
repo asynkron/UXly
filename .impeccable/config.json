@@ -65,6 +65,15 @@
         ],
         "createdAt": "2026-12-29T21:29:23.418Z",
         "reason": "Agent: page-wide type ratios mix unrelated examples, including deliberately inconsistent heading sizes in bad-04. The tests render each case in isolation."
+      },
+      {
+        "rule": "undersized-ui-text",
+        "value": "*",
+        "files": [
+          "test-patterns.html"
+        ],
+        "createdAt": "2026-12-31T06:18:45.310Z",
+        "reason": "Agent: UXly cases bad-23, bad-25 and bad-26 use 10px button subtext, badge text and role text to test inconsistent component styles."
       }
     ]
   }

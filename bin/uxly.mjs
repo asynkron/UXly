@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { analyzePage, settleDocument, waitForDocument } from "../lib/analyze-page.mjs";
 import { captureLayout, compareLayouts } from "../lib/responsive.mjs";
 import { reviewPage } from "../lib/review.mjs";
+import { comparePageModels, visualRole } from "../lib/site-patterns.mjs";
 import {
   CdpClient,
   evaluate,
@@ -25,13 +26,29 @@ const globalHelp = `UXly ${packageMetadata.version} — browser-rendered UI cons
 Usage:
   uxly analyze <url> [options]
   uxly analyze --cdp <endpoint> [--target <text>] [options]
+  uxly compare <report.json> <report.json> [...] [--json]
   uxly --help
   uxly --version
 
 Commands:
   analyze    Analyze a URL or a page in an existing Chromium session
+  compare    Learn component patterns across saved page reports
 
-Run "uxly analyze --help" for analysis options.`;
+Run "uxly analyze --help" or "uxly compare --help" for options.`;
+
+const compareHelp = `Usage:
+  uxly compare <report.json> <report.json> [...] [--json]
+
+Compare saved single-viewport reports offline. Use the same site and viewport.
+Patterns require matching components on at least three distinct page URLs.
+Include another page to check for structural differences.
+
+  --json      Write patterns and advisory findings as JSON
+  -h, --help  Show this help
+
+Exit codes:
+  0  Comparison completed
+  2  Usage or report error`;
 
 const analyzeHelp = `Usage:
   uxly analyze <url> [options]
@@ -54,6 +71,7 @@ Browser:
 
 Output:
   --json                    Write compact, machine-readable JSON to stdout
+  --structure               Show up to 120 nodes per viewport (JSON always includes the full tree)
   --output <path>           Also save a pretty-printed JSON report
   --review-command <path>   Send a viewport PNG and evidence to a trusted reviewer
   --fail-on <level>         none, warn, or error (default: none)
@@ -108,6 +126,7 @@ function parseAnalyzeArguments(argumentsList) {
     headed: false,
     screenshots: true,
     json: false,
+    structure: false,
     output: null,
     failOn: "none",
     help: false,
@@ -121,6 +140,7 @@ function parseAnalyzeArguments(argumentsList) {
     else if (argument === "--review-command") options.reviewCommand = optionValue(argumentsList, index++, argument);
     else if (argument === "--no-screenshots") options.screenshots = false;
     else if (argument === "--json") options.json = true;
+    else if (argument === "--structure") options.structure = true;
     else if (argument === "--url") options.url = optionValue(argumentsList, index++, argument);
     else if (argument === "--cdp") options.cdp = optionValue(argumentsList, index++, argument);
     else if (argument === "--target") options.target = optionValue(argumentsList, index++, argument);
@@ -195,7 +215,38 @@ function reachedThreshold(findings, threshold) {
   return findings.some((finding) => finding.severity === "warn" || finding.severity === "error");
 }
 
-function humanReport(report, outputPath) {
+// Labels and report files can contain page-provided terminal control sequences.
+function singleLine(text) {
+  return text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
+}
+
+function structureLines({ pageModel, viewport }) {
+  const { rootId, nodes, relations } = pageModel;
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const outgoing = Map.groupBy(relations, relation => relation.from);
+  const lines = [`Page structure (${viewport.width}×${viewport.height})`];
+  const limit = 120;
+  function visit(id, depth) {
+    const node = byId.get(id);
+    const name = node.name ? ` “${node.name.length > 64 ? node.name.slice(0, 63) + "…" : node.name}”` : "";
+    const role = visualRole(node);
+    const details = [node.visualType, node.purpose].filter(value => value && value !== node.type && value !== role);
+    const links = outgoing.get(id) ?? [];
+    for (const link of links.slice(0, 3)) details.push(`${link.type} [${link.to}]`);
+    if (links.length > 3) details.push(`+${links.length - 3} relations`);
+    details.push(node.confidence);
+    lines.push(`${"  ".repeat(depth)}[${id}] ${role}${name} (${details.join(", ")})`);
+    for (const child of node.childIds) {
+      if (lines.length > limit) break;
+      visit(child, depth + 1);
+    }
+  }
+  visit(rootId, 0);
+  if (nodes.length > limit) lines.push(`… ${nodes.length - limit} additional nodes in the JSON report`);
+  return lines;
+}
+
+function humanReport(report, { output, structure }) {
   const counts = report.summary.findingCounts;
   const lines = [
     `UXly ${report.score}/100 — ${report.title || report.url}`,
@@ -217,12 +268,13 @@ function humanReport(report, outputPath) {
   }
   if (report.findings.length > 20) lines.push(`… ${report.findings.length - 20} additional findings in the JSON report`);
   for (const view of report.viewportReports ?? [report]) {
+    if (structure) lines.push(...structureLines(view));
     for (const observation of view.review?.observations ?? []) {
       lines.push(`REVIEW ${view.viewport.width}px [${observation.evidence.join(", ")}] ${observation.message}`);
     }
   }
-  if (outputPath) lines.push(`Report: ${resolve(outputPath)}`);
-  return lines.join("\n");
+  if (output) lines.push(`Report: ${resolve(output)}`);
+  return lines.map(singleLine).join("\n");
 }
 
 async function writeOutputs(report, options) {
@@ -233,7 +285,44 @@ async function writeOutputs(report, options) {
     await writeFile(outputPath, `${JSON.stringify(report, null, 2)}\n`);
   }
   if (options.json) process.stdout.write(`${serialized}\n`);
-  else process.stdout.write(`${humanReport(report, options.output)}\n`);
+  else process.stdout.write(`${humanReport(report, options)}\n`);
+}
+
+async function runCompare(args) {
+  if (args.includes("--help") || args.includes("-h")) {
+    process.stdout.write(`${compareHelp}\n`);
+    return 0;
+  }
+  const files = args.filter(arg => arg !== "--json");
+  const unknown = files.find(arg => arg.startsWith("-"));
+  if (unknown) throw new CliError(`Unknown option: ${unknown}`);
+  if (files.length < 2) throw new CliError("compare requires at least two JSON reports");
+  const reports = [];
+  for (const file of files) {
+    const text = await readFile(file, "utf8");
+    try {
+      reports.push(JSON.parse(text));
+    } catch {
+      throw new Error(`Invalid JSON in ${file}`);
+    }
+  }
+  const result = comparePageModels(reports);
+  if (args.includes("--json")) {
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
+  const { patterns, findings } = result;
+  const lines = [`UXly comparison — ${patterns.length} pattern${patterns.length === 1 ? "" : "s"}, ` +
+    `${findings.length} difference${findings.length === 1 ? "" : "s"}`];
+  if (!patterns.length) lines.push("No consistent pattern across at least three distinct page URLs.");
+  for (const { region, context, slots, support, sampleSize } of patterns) {
+    lines.push(`${region} in ${context} (${support}/${sampleSize})  ${slots.join(", ")}`);
+  }
+  for (const item of findings) {
+    lines.push(`INFO ${item.category} ${item.url} [${item.componentId}]  ${item.message}`);
+  }
+  process.stdout.write(lines.map(singleLine).join("\n") + "\n");
+  return 0;
 }
 
 async function runAnalyze(options) {
@@ -350,6 +439,7 @@ async function main(argumentsList) {
     process.stdout.write(`${packageMetadata.version}\n`);
     return 0;
   }
+  if (argumentsList[0] === "compare") return await runCompare(argumentsList.slice(1));
   if (argumentsList[0] !== "analyze") throw new CliError(`Unknown command: ${argumentsList[0]}`);
   const options = parseAnalyzeArguments(argumentsList.slice(1));
   if (options.help) {
@@ -362,7 +452,10 @@ async function main(argumentsList) {
 try {
   process.exitCode = await main(process.argv.slice(2));
 } catch (error) {
-  process.stderr.write(`uxly: ${error.message}\n`);
-  if (error instanceof CliError) process.stderr.write('Run "uxly analyze --help" for usage.\n');
+  process.stderr.write(`uxly: ${error.message.split("\n").map(singleLine).join("\n")}\n`);
+  if (error instanceof CliError) {
+    const command = process.argv[2] === "compare" ? "compare" : "analyze";
+    process.stderr.write(`Run "uxly ${command} --help" for usage.\n`);
+  }
   process.exitCode = 2;
 }
