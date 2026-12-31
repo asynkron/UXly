@@ -2688,8 +2688,125 @@
     return { metrics, issues };
   }
 
-  function analyzeInteractionClarity(elements) {
+  function analyzeCrossedLabels(elements) {
+    // Look for a reciprocal swap, not just a label far from its field.
+    // Only use visible, hit-testable boxes in this viewport.
+    function exposed({ el, rect: r }) {
+      return r.height >= 10 && r.width >= 10 &&
+        el.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+    }
+    const fields = elements.filter(({ tag, el }) => tag === "select" || tag === "textarea" ||
+      (tag === "input" && /^(text|search|email|password|url|tel|number)$/.test(el.type)));
+    const labels = new Map(elements.filter(item => item.tag === "label" && item.el.htmlFor)
+      .map(item => [item.el, item]));
+
+    function placement(a, b) {
+      const above = b.top - a.bottom;
+      if (above >= -2 && above <= 16 && (Math.abs(a.left - b.left) <= 8 ||
+          Math.abs(a.right - b.right) <= 8 || Math.abs(a.left + a.right - b.left - b.right) <= 16)) return "above";
+      if (Math.abs(a.top + a.bottom - b.top - b.bottom) > 10) return null;
+      if (b.left - a.right >= -2 && b.left - a.right <= 24) return "left";
+      if (a.left - b.right >= -2 && a.left - b.right <= 24) return "right";
+      return null;
+    }
+
     const issues = [];
+    for (const group of Map.groupBy(fields, field => field.el.form).values()) {
+      // Bound pairwise comparisons and don't infer a match from a partial group.
+      if (group.length < 2 || group.length > 128) continue;
+      const swaps = new Map();
+      for (const field of group) {
+        const { el } = field;
+        if (el.matches(":disabled, [aria-disabled=true]") || !exposed(field) || el.labels.length !== 1) continue;
+        const label = labels.get(el.labels[0]);
+        if (!label || !exposed(label) || !label.el.innerText.trim() || label.el.getClientRects().length !== 1) continue;
+        const a = label.rect, b = field.rect;
+        // A label touching its own control may simply follow it.
+        const gap = Math.max(a.left - b.right, b.left - a.right, a.top - b.bottom, b.top - a.bottom);
+        if (gap < 4) continue;
+        const matches = group.filter(candidate => placement(a, candidate.rect));
+        if (matches.length !== 1 || matches[0] === field) continue;
+        const other = matches[0];
+        const position = placement(a, other.rect);
+        const peer = swaps.get(other);
+        swaps.set(field, { other, position, label });
+        if (peer?.other !== field || peer.position !== position) continue;
+        const first = "#" + CSS.escape(other.el.id), second = "#" + CSS.escape(el.id);
+        issues.push({ category: "crossed-labels", severity: "warn", selector: first, uxlyId: getUxlyId(other.el),
+          position, pairs: [
+            { target: first, labelRect: peer.label.rect, fieldRect: other.rect },
+            { target: second, labelRect: label.rect, fieldRect: field.rect },
+          ],
+          message: `The labels for "${first}" and "${second}" each sit next to the other field. Check each label's "for" attribute and the visual order.` });
+      }
+    }
+    return issues;
+  }
+
+  // A center-only probe misses buttons whose edges hit a different control.
+  // Count a point only when the button itself is also in the browser's hit stack.
+  function analyzePartialHits(elements) {
+    const issues = [];
+    const button = 'button, input[type=button], input[type=submit], input[type=reset], [role=button]';
+    const control = button + ', a[href], [role=link], input, select, textarea';
+    const grid = [0.1, 0.3, 0.5, 0.7, 0.9];
+    const samples = grid.length ** 2;
+    let tested = 0;
+
+    function floating(el) {
+      if (el.closest('dialog, [aria-modal=true], [popover], [role=menu], [role=listbox], [aria-roledescription=carousel]')) return true;
+      for (let p = el; p && p !== document.body; p = p.parentElement) {
+        const s = getComputedStyle(p);
+        if (s.position === "sticky" || s.position === "fixed" ||
+            (/(auto|scroll)/.test(s.overflowY) && p.scrollHeight > p.clientHeight) ||
+            (/(auto|scroll)/.test(s.overflowX) && p.scrollWidth > p.clientWidth)) return true;
+      }
+      return false;
+    }
+
+    function transparentLayer(el) {
+      const s = getComputedStyle(el);
+      return s.opacity === "0" || (el.matches("div, span") && s.position === "absolute" &&
+        !el.childElementCount && !el.textContent.trim() && isTransparent(s.backgroundColor) && s.backgroundImage === "none");
+    }
+
+    for (const item of elements) {
+      const { el, rect: r, selector } = item;
+      if (tested >= 80) break;
+      if (!el.matches(button) || r.width < 24 || r.height < 24 || r.height > 100 ||
+          r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight ||
+          !isPointerTarget(item) || el.closest('[aria-disabled=true]') || el.getClientRects().length !== 1 || floating(el)) continue;
+      tested++;
+      const center = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      if (!el.contains(document.elementFromPoint(center.x, center.y))) continue;
+      const misses = [];
+      for (const dx of grid) for (const dy of grid) {
+        if (dx === 0.5 && dy === 0.5) continue;
+        const x = Math.round(r.left + r.width * dx), y = Math.round(r.top + r.height * dy);
+        const hit = document.elementFromPoint(x, y);
+        if (!hit || el.contains(hit) || hit.contains(el) || hit.closest("label")?.control === el ||
+            !document.elementsFromPoint(x, y).includes(el)) continue;
+        const other = hit.closest(control);
+        if (other ? other.contains(el) : !transparentLayer(hit)) continue;
+        misses.push({ blocker: other || hit, x, y });
+      }
+      // A single sampled edge (5/25) is insufficient evidence.
+      for (const [blocker, points] of Map.groupBy(misses, p => p.blocker)) {
+        if (points.length < 8 || floating(blocker)) continue;
+        const blockerSelector = getSelector(blocker);
+        const { x, y } = points[0];
+        issues.push({ category: "partial-hit-target", severity: "warn", selector, uxlyId: getUxlyId(el),
+          rect: r, blockerSelector, blockerUxlyId: getUxlyId(blocker),
+          samples, intercepted: points.length, center, example: { x, y },
+          message: `"${selector}" receives center hits, but "${blockerSelector}" intercepts ${points.length} of ${samples} probes, including (${x}, ${y}). Separate the hit areas or let decoration ignore pointer events.` });
+        break;
+      }
+    }
+    return issues;
+  }
+
+  function analyzeInteractionClarity(elements) {
+    const issues = [...analyzeCrossedLabels(elements), ...analyzePartialHits(elements)];
     const actions = elements.filter(item => item.el.matches('a, button, [role="link"], [role="button"]') &&
       isPointerTarget(item) && !item.el.closest('[aria-disabled="true"], [aria-hidden="true"], pre, code'));
     const ratio = (a, b) => contrastRatio(relativeLuminance(a), relativeLuminance(b));
@@ -3532,15 +3649,7 @@
     }
 
     findings.push(...analyses.visualHierarchy.issues, ...analyses.responsive.issues);
-    const interactions = Map.groupBy(analyses.interactionClarity.issues, issue => issue.category + issue.severity);
-    for (const group of interactions.values()) {
-      findings.push(...group.slice(0, 3));
-      if (group.length > 3) {
-        const { category, severity } = group[0];
-        findings.push({ category, severity,
-          message: `${group.length - 3} more examples of ${category}. See analyses.interactionClarity.issues.` });
-      }
-    }
+    appendInteractionFindings(findings, analyses.interactionClarity.issues);
 
     // Sort: errors first, then warns, then info
     const severityOrder = { error: 0, warn: 1, info: 2 };
@@ -3561,6 +3670,18 @@
     }
 
     return findings;
+  }
+
+  function appendInteractionFindings(findings, issues) {
+    const interactions = Map.groupBy(issues, issue => issue.category + issue.severity);
+    for (const group of interactions.values()) {
+      findings.push(...group.slice(0, 3));
+      if (group.length > 3) {
+        const { category, severity } = group[0];
+        findings.push({ category, severity,
+          message: `${group.length - 3} more examples of ${category}. See analyses.interactionClarity.issues.` });
+      }
+    }
   }
 
   // ─── Scoring ──────────────────────────────────────────────
@@ -3602,7 +3723,8 @@
       if (["low-contrast", "tight-line-height", "tiny-ui-text", "cramped-text", "missing-label"].includes(category)) return "readability";
       if (["weak-heading-hierarchy", "visual-clutter", "color-sprawl", "inverted-action-hierarchy"].includes(category)) return "hierarchy";
       if (["misleading-link-cue", "indistinct-inline-link", "unnamed-image-control", "blocked-interactive",
-        "button-without-semantics", "conflicting-disabled-state",
+        "button-without-semantics", "conflicting-disabled-state", "crossed-labels",
+        "partial-hit-target", "indistinguishable-choices",
         "overlapping-controls", "tiny-tap-target"].includes(category)) return "interaction";
       if (["horizontal-overflow", "mobile-scale", "inconsistent-section-spacing", "misaligned-siblings",
         "inconsistent-gap", "text-clipped", "nested-scroll", "cramped-padding", "nested-panel",
@@ -3856,6 +3978,68 @@
       return { canvas, ctx, pixels: ctx.getImageData(0, 0, canvas.width, canvas.height).data };
     }
 
+    // Ellipses are common. Compare the entire control, including icons and
+    // secondary text, before warning that two different labels look alike.
+    function analyzeIndistinguishableChoices(normal, clean) {
+      if (!normal || normal.canvas.width !== clean.canvas.width ||
+          normal.canvas.height !== clean.canvas.height) return [];
+      const { width, height } = normal.canvas;
+      const pixels = new Uint32Array(normal.pixels.buffer);
+      const background = new Uint32Array(clean.pixels.buffer);
+      const controls = 'a[href], button, [role="button"], [role="tab"]';
+      const labels = new Map();
+      for (const { el, styles, scrollWidth, clientWidth } of contentElements) {
+        if (styles.textOverflow !== "ellipsis" || !["hidden", "clip"].includes(styles.overflowX) ||
+            scrollWidth <= clientWidth + 1 || !el.isConnected) continue;
+        // The text can be in a span even when the link itself clips it.
+        const text = !originalText.has(el) && el.childElementCount === 1 ? el.firstElementChild : el;
+        if (!originalText.has(text) || changedText.has(text) || directTextSnapshot(text) !== originalText.get(text)) continue;
+        const owner = el.closest(controls);
+        if (owner) labels.set(owner, text.innerText?.trim().replace(/\s+/g, " "));
+      }
+      if (labels.size < 2) return [];
+
+      function crop({ el, rect: r }) {
+        const current = roundRect(el.getBoundingClientRect());
+        if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight ||
+            ["left", "top", "right", "bottom"].some(edge => r[edge] !== current[edge]) ||
+            !el.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2))) return null;
+        const left = Math.round(r.left * width / innerWidth), top = Math.round(r.top * height / innerHeight);
+        return { offset: top * width + left, w: Math.round(r.right * width / innerWidth) - left,
+          h: Math.round(r.bottom * height / innerHeight) - top };
+      }
+
+      function sameRendering(a, b) {
+        if (!a || !b || a.w !== b.w || a.h !== b.h) return false;
+        let ink = 0;
+        for (let y = 0; y < a.h; y++) {
+          for (let x = 0; x < a.w; x++) {
+            const i = a.offset + y * width + x, j = b.offset + y * width + x;
+            if (pixels[i] !== pixels[j]) return false;
+            // A pair of empty or obscured rectangles is not text evidence.
+            if (pixels[i] !== background[i] && pixels[j] !== background[j]) ink++;
+          }
+        }
+        return ink >= 12;
+      }
+
+      const issues = [];
+      const choices = new Map(contentElements.filter(({ el }) => labels.get(el) &&
+        !el.closest('[aria-disabled="true"]') && el.getClientRects().length === 1)
+        .filter(isPointerTarget).map(item => [item.el, item]));
+      for (const [el, peer] of choices) {
+        const first = choices.get(el.previousElementSibling);
+        if (!first || first.tag !== peer.tag || labels.get(first.el) === labels.get(el) ||
+            (peer.tag === "a" && first.el.href === el.href) || !sameRendering(crop(first), crop(peer))) continue;
+        const uxlyId = getUxlyId(first.el);
+        issues.push({ category: "indistinguishable-choices", severity: "warn", selector: first.selector,
+          uxlyId, componentId: elementToComponent[uxlyId], rect: first.rect, peerSelector: peer.selector,
+          peerUxlyId: getUxlyId(el), peerRect: peer.rect,
+          message: `Different labels on "${first.selector}" at (${first.rect.left}, ${first.rect.top}) and "${peer.selector}" at (${peer.rect.left}, ${peer.rect.top}) render identically after truncation. Keep the distinguishing text visible or allow wrapping.` });
+      }
+      return issues;
+    }
+
     window.uxlyRefineWithScreenshots = async function(
       normalDataUrl, cleanDataUrl, blackMaskDataUrl, whiteMaskDataUrl
     ) {
@@ -4001,6 +4185,8 @@
       }
 
       const refinedFindings = result.findings.filter(f => f.category !== "low-contrast" && f.category !== "contrast-unverified");
+      const choices = analyzeIndistinguishableChoices(normal, clean);
+      appendInteractionFindings(refinedFindings, choices);
       reportUnverifiedContrast(refinedFindings, unverifiedContrast);
       const palette = result.analyses.palette;
 
@@ -4048,7 +4234,8 @@
       const findingCounts = { error: 0, warn: 0, info: 0 };
       for (const f of refinedFindings) findingCounts[f.severity]++;
 
-      const refinedAnalyses = { ...result.analyses, contrast: newContrast, unverifiedContrast };
+      const refinedAnalyses = { ...result.analyses, contrast: newContrast, unverifiedContrast,
+        interactionClarity: { issues: [...result.analyses.interactionClarity.issues, ...choices] } };
       const scoring = computeScore(refinedFindings, refinedAnalyses);
       const refined = {
         ...result,

@@ -50,7 +50,7 @@ Browser:
   --settle <ms>                Extra wait after load and fonts (default: 250)
   --chrome <path>              Chromium/Chrome executable
   --headed                     Show the launched browser
-  --no-screenshots             Use DOM-composited contrast only
+  --no-screenshots             Use DOM contrast and skip the pixel comparison of choices
 
 Output:
   --json                    Write compact, machine-readable JSON to stdout

@@ -101,11 +101,31 @@ checks overlays and focusable controls.
 | `misleading-link-cue` | warn | An underline appears on adjacent text while the actual link blends into the sentence |
 | `indistinct-inline-link` | warn/info | A prose link relies on color alone. Contrast below 3∶1 against surrounding text triggers a warning |
 | `inverted-action-hierarchy` | warn | A faint Next or Continue action appears beside a larger filled Cancel action |
+| `crossed-labels` | warn | Two explicit labels each sit above or beside the other field in the same form group |
+| `partial-hit-target` | warn | The center of a button works, but another control or a transparent layer intercepts at least 8 of 25 hit tests |
+| `indistinguishable-choices` | warn | Two adjacent controls have different labels but look identical after truncation with an ellipsis |
 
 These are visual heuristics. The action comparison recognizes English labels.
 The clutter check estimates occupied space from text and image rectangles.
 Inspect `analyses.visualHierarchy.metrics` and `analyses.interactionClarity.issues`
 for the measurements and individual examples.
+
+The label, hit area and truncated choice checks use the current viewport.
+They send no clicks and do not read field values.
+The label check requires a unique visual match in
+both directions for two text fields, text areas or selects with one label
+each. It skips groups with more than 128 fields.
+
+The button check samples a 5 × 5 grid on up to 80 fully visible button boxes.
+One blocker must win at least eight points with the button underneath.
+The report includes the center, one intercepted point and the blocker.
+These are browser hit tests. Event handlers can change what a click does.
+
+For example, two file links can both read “Quarterly report…” even though
+they open different files. UXly compares the full controls pixel for pixel,
+including any icons, and checks for visible text using the existing captures.
+It compares adjacent sibling links, buttons and tabs, skipping links to the
+same destination. The check is unavailable with `--no-screenshots`.
 
 ### Color & Palette
 
