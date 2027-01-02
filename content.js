@@ -3075,6 +3075,23 @@
 
   // ─── Analysis: Cramped Padding ──────────────────────────
 
+  const paddingSides = ["top", "right", "bottom", "left"];
+  const captureWidth = visualViewport?.width || innerWidth;
+  const captureHeight = visualViewport?.height || innerHeight;
+  const inCapture = r => r.bottom > 0 && r.right > 0 && r.top < captureHeight && r.left < captureWidth;
+  // The ink gap includes whitespace within the typeface and line box.
+  const minInkGap = fontSize => Math.max(8, fontSize * 0.5);
+  const edgeGap = (rect, side, edge) => side === "left" || side === "top" ? rect[side] - edge : edge - rect[side];
+
+  // A highlighted value can wrap and occupy the entire width of a table
+  // column. A flex layout can also give it a block box. Keep checking
+  // standalone examples and the surrounding panel.
+  function isTableToken({ el, styles }) {
+    return /\b(monospace|mono|menlo|consolas|courier)\b/i.test(styles.fontFamily) &&
+      !!el.closest('td,th,[role="cell"],[role="gridcell"]') && !el.closest("pre") && !el.querySelector("pre");
+  }
+
+  // Layout fallback for offscreen content and runs without glyph masks.
   function analyzeCrampedPadding(elements) {
     const issues = [];
     const visible = new Set(elements.map(item => item.el));
@@ -3096,7 +3113,8 @@
       if (item.rect.width < 60 || item.rect.height < 20) continue;
       // Inline snippets and highlighted source lines use the surrounding
       // line box. Keep checking the padding of the block that contains them.
-      if ((item.tag === "code" && s.display.startsWith("inline")) || item.el.matches("pre code *")) continue;
+      if ((item.tag === "code" && s.display.startsWith("inline")) || item.el.matches("pre code *") ||
+          isTableToken(item)) continue;
       if (["span", "a", "button", "input", "select", "textarea", "label", "th", "td", "li", "table", "nav"].includes(item.tag)) continue;
       // Skip flex/grid containers whose children are interactive elements with their own padding (toolbars, nav bars)
       if (s.display === "flex" || s.display === "inline-flex" || s.display === "grid") {
@@ -3151,13 +3169,157 @@
 
       if (cramped.length >= 2) {
         issues.push({
-          selector: item.selector,
+          selector: item.selector, uxlyId: getUxlyId(item.el), rect: item.rect, source: "layout",
+          textInViewport: rects.some(inCapture),
           padding: `${Math.round(pt)} ${Math.round(pr)} ${Math.round(pb)} ${Math.round(pl)}`,
           fontSize: Math.round(fontSize),
           crampedSides: cramped,
           minRecommended: Math.round(minPadding),
         });
       }
+    }
+    return issues;
+  }
+
+  // Find the inner edge of a border or a change of fill. A majority of
+  // samples must agree, allowing for rounded corners and overlapping text.
+  function paintedEdges(frame, normal, clean, sx, sy) {
+    const { width, height } = clean.canvas;
+    const { rect, item } = frame;
+    const style = item && getComputedStyle(item.el);
+    const transition = (pixels, i, j) => Math.max(Math.abs(pixels[i] - pixels[j]),
+      Math.abs(pixels[i+1] - pixels[j+1]), Math.abs(pixels[i+2] - pixels[j+2])) >= 6;
+    const edges = [];
+    for (const side of paddingSides) {
+      const vertical = side === "left" || side === "right";
+      const scale = vertical ? sx : sy;
+      const inset = style ? parseFloat(style.getPropertyValue("border-" + side + "-width")) : 0;
+      const start = side === "left" || side === "top";
+      const expected = Math.round((rect[side] + (start ? inset : -inset)) * scale);
+      const from = Math.max(0, vertical ? rect.top * sy : rect.left * sx);
+      const to = Math.min(vertical ? height : width, vertical ? rect.bottom * sy : rect.right * sx);
+      // Flood-filled regions use a coarser grid than layout rectangles.
+      const radius = Math.ceil((item ? 1 : 3) * scale);
+      let best = 0, position;
+      for (let d = 0; d <= radius; d++) {
+        for (const edge of d ? [expected - d, expected + d] : [expected]) {
+          if (edge < 1 || edge >= (vertical ? width : height)) continue;
+          let hits = 0;
+          for (let k = 1; k <= 9; k++) {
+            const pos = Math.floor(from + (to - from) * k / 10);
+            const i = 4 * (vertical ? pos * width + edge : edge * width + pos);
+            const j = i - (vertical ? 4 : 4 * width);
+            // currentColor borders can vanish when text is made transparent.
+            if (transition(normal.pixels, i, j) && (inset || transition(clean.pixels, i, j))) hits++;
+          }
+          if (hits > best && hits >= 5) {
+            position = edge / scale;
+            best = hits;
+          }
+        }
+        if (best === 9) break;
+      }
+      if (best) edges.push([side, position]);
+    }
+    return edges;
+  }
+
+  // Only ink visible in the original capture counts. A mask alone also
+  // contains transparent text and can change when a background animates.
+  function visibleInk(line, normal, clean, black, white, sx, sy) {
+    const { width, height } = clean.canvas;
+    const x0 = Math.max(0, Math.floor(line.left * sx)), x1 = Math.min(width, Math.ceil(line.right * sx));
+    const y0 = Math.max(0, Math.floor(line.top * sy)), y1 = Math.min(height, Math.ceil(line.bottom * sy));
+    let left = x1, right = x0, top = y1, bottom = y0, count = 0;
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const i = (y * width + x) * 4;
+        if (white.pixels[i] - black.pixels[i] < 48 || white.pixels[i+1] - black.pixels[i+1] < 48 ||
+            white.pixels[i+2] - black.pixels[i+2] < 48) continue;
+        if (Math.max(Math.abs(normal.pixels[i] - clean.pixels[i]),
+            Math.abs(normal.pixels[i+1] - clean.pixels[i+1]),
+            Math.abs(normal.pixels[i+2] - clean.pixels[i+2])) < 12) continue;
+        count++;
+        left = Math.min(left, x); right = Math.max(right, x + 1);
+        top = Math.min(top, y); bottom = Math.max(bottom, y + 1);
+      }
+    }
+    return count >= 4 ? { left: left / sx, right: right / sx, top: top / sy, bottom: bottom / sy } : null;
+  }
+
+  function measurePaintedPadding(elements, panels, normal, clean, black, white, stable) {
+    const sx = clean.canvas.width / captureWidth, sy = clean.canvas.height / captureHeight;
+    const issues = [];
+    const frames = [];
+    const text = [];
+    const controls = 'button,a,input,select,textarea,label,[role=button],[role=link],pre code *,[contenteditable=true]';
+    for (const item of elements) {
+      const { el, styles: s, rect } = item;
+      if (!inCapture(rect) || !el.isConnected || el.closest(controls)) continue;
+      if (hasDirectText(el) && !el.closest('[inert], [aria-hidden="true"]') && stable(el)) text.push(item);
+      if (rect.width < 60 || rect.height < 20 || s.display === "inline" || s.display.startsWith("table")) continue;
+      // A tiny status chip can be intentionally snug on both sides.
+      // Class names and inline/block layout vary across component libraries.
+      const em = parseFloat(s.fontSize);
+      if ((rect.height <= 2 * em && rect.width <= 10 * em) || isTableToken(item)) continue;
+      if (isTransparent(s.backgroundColor) && !parseFloat(s.borderTopWidth) &&
+          !parseFloat(s.borderBottomWidth) && s.boxShadow === "none") {
+        const style = getComputedStyle(el);
+        if (style.backgroundImage === "none" && !parseFloat(style.borderLeftWidth) &&
+            !parseFloat(style.borderRightWidth) && style.outlineStyle === "none" &&
+            getComputedStyle(el, "::before").content === "none" &&
+            getComputedStyle(el, "::after").content === "none") continue;
+      }
+      frames.push({ item, rect });
+    }
+    for (const rect of panels) {
+      if (!frames.some(f => paddingSides.every(side => Math.abs(f.rect[side] - rect[side]) <= 4))) {
+        frames.push({ rect });
+      }
+    }
+    if (!frames.length) return issues;
+    frames.sort((a, b) => rectArea(a.rect) - rectArea(b.rect));
+    // Text may belong to another layer. Match the smallest visible surface
+    // at its coordinates, regardless of wrapper depth or DOM ownership.
+    for (const item of text) {
+      const fontSize = parseFloat(item.styles.fontSize);
+      const limit = minInkGap(fontSize);
+      for (const line of directTextRects(item.el)) {
+        if (!inCapture(line) || line.width < 2 || line.height < 2) continue;
+        // A tight line-height can put the text range outside a card even
+        // when all its ink is inside. Only the ink must fit the frame.
+        let ink;
+        const frame = frames.find(f => {
+          if (line.right <= f.rect.left || line.left >= f.rect.right ||
+              line.bottom <= f.rect.top || line.top >= f.rect.bottom) return false;
+          f.edges ??= paintedEdges(f, normal, clean, sx, sy);
+          if (f.edges.length < 2 || !f.edges.some(([side, edge]) => edgeGap(line, side, edge) < limit)) return false;
+          if (ink === undefined) ink = visibleInk(line, normal, clean, black, white, sx, sy);
+          return ink && rectContains(f.rect, ink);
+        });
+        if (!frame) continue;
+        for (const [side, edge] of frame.edges) {
+          const gap = edgeGap(ink, side, edge);
+          if (gap < -1 || gap >= limit) continue;
+          frame.tight ??= {};
+          if (!frame.tight[side] || frame.tight[side].gap > gap) {
+            frame.tight[side] = { gap: Math.max(0, gap), fontSize };
+          }
+        }
+      }
+    }
+    for (const { item, rect, tight } of frames) {
+      if (!tight || Object.keys(tight).length < 2) continue;
+      const fontSize = Math.max(...Object.values(tight).map(t => t.fontSize));
+      const gaps = Object.fromEntries(Object.entries(tight).map(([s, t]) => [s, Math.round(t.gap * 10) / 10]));
+      const s = item?.styles;
+      issues.push({
+        source: "masked-pixel", selector: item?.selector ?? "painted panel", rect,
+        ...(item && { uxlyId: getUxlyId(item.el),
+          padding: [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft].map(parseFloat).join(" ") }),
+        fontSize, minRecommended: Math.ceil(minInkGap(fontSize)), gaps,
+        crampedSides: Object.entries(gaps).map(([side, gap]) => side + ":" + gap + "px"),
+      });
     }
     return issues;
   }
@@ -4756,8 +4918,12 @@
     const cramped = analyses.crampedPadding;
     if (cramped.length > 0) {
       for (const c of cramped.slice(0, 5)) {
-        findings.push({ severity: "warn", category: "cramped-padding",
-          message: `"${c.selector}" has text (${c.fontSize}px) pressed against its borders (padding: ${c.padding}px). Cramped sides: ${c.crampedSides.join(", ")}. Use at least ${c.minRecommended}px padding for comfortable reading.` });
+        const measured = c.source === "masked-pixel";
+        const label = c.uxlyId ? `"${c.selector}"` : `The panel at (${c.rect.left}, ${c.rect.top})`;
+        findings.push({ severity: "warn", category: "cramped-padding", uxlyId: c.uxlyId, rect: c.rect,
+          message: measured
+            ? `${label} has little space between visible text and the edge (${c.crampedSides.join(", ")}). Increase the space around the text.`
+            : `${label} has text close to its edges according to layout. CSS padding on tight sides: ${c.crampedSides.join(", ")}. Check the rendered spacing.` });
       }
       if (cramped.length > 5) {
         findings.push({ severity: "warn", category: "cramped-padding",
@@ -5026,6 +5192,8 @@
     const { report: consistency, peers } = analyzeConsistency(active);
     const analyses = {
       ...baseAnalyses,
+      crampedPadding: paint?.crampedPadding ?? baseAnalyses.crampedPadding,
+      unverifiedPadding: paint?.unverifiedPadding ?? [],
       tapTargets: analyzeTapTargets(elements),
       structure: analyzePageStructure(pageModel),
       frequencies: measureFrequencies(active),
@@ -5257,6 +5425,8 @@
       const blackMask = blackMaskDataUrl ? await screenshotCanvas(blackMaskDataUrl) : null;
       const whiteMask = whiteMaskDataUrl ? await screenshotCanvas(whiteMaskDataUrl) : null;
       const hasGlyphMask = !!(normal && blackMask && whiteMask &&
+        normal.canvas.width === clean.canvas.width &&
+        normal.canvas.height === clean.canvas.height &&
         blackMask.canvas.width === clean.canvas.width &&
         blackMask.canvas.height === clean.canvas.height &&
         whiteMask.canvas.width === clean.canvas.width &&
@@ -5267,7 +5437,14 @@
       // Resolve visual boundaries before scoring and attaching findings.
       const rails = detectPaintedRails(clean, vw, vh);
       const panels = paintedPanels(clean, vw, vh, normal);
-      if (rails.length || panels.length) result = analyzeRegions({ rails, panels });
+      const stableText = el => !changedText.has(el) && directTextSnapshot(el) === originalText.get(el);
+      const crampedPadding = hasGlyphMask ? measurePaintedPadding(elements, panels,
+        normal, clean, blackMask, whiteMask, stableText) : baseAnalyses.crampedPadding;
+      // Preserve offscreen layout candidates separately from measured issues.
+      const unverifiedPadding = hasGlyphMask ? baseAnalyses.crampedPadding.filter(i => !i.textInViewport) : [];
+      if (rails.length || panels.length || (hasGlyphMask && (crampedPadding.length || baseAnalyses.crampedPadding.length))) {
+        result = analyzeRegions({ rails, panels, crampedPadding, unverifiedPadding });
+      }
       const scaleX = clean.canvas.width / vw;
       const scaleY = clean.canvas.height / vh;
 
@@ -5349,7 +5526,7 @@
 
         const inViewport = item.rect.bottom > 0 && item.rect.top < vh &&
           item.rect.right > 0 && item.rect.left < vw;
-        if (!item.el.isConnected || changedText.has(item.el) || directTextSnapshot(item.el) !== originalText.get(item.el)) {
+        if (!item.el.isConnected || !stableText(item.el)) {
           unverifiedContrast.push(item.selector);
           continue;
         }

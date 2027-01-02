@@ -88,7 +88,8 @@ async function run() {
       await cdp.send("Page.navigate", { url: `${baseUrl}?case=${encodeURIComponent(definition.id)}` }, sessionId);
       await waitForAnalysis(cdp, sessionId);
 
-      const screenshotCase = definition.id === "bad-33" || definition.id === "bad-36" || definition.id === "good-layers";
+      const screenshotCase = ["bad-14", "bad-18", "good-padding", "good-empty", "bad-33", "bad-36", "good-layers"]
+        .includes(definition.id);
       const result = await analyzePage(cdp, sessionId, { screenshots: screenshotCase });
       const actual = {
         categories: [...new Set(result.findings.map((finding) => finding.category))],

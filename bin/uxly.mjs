@@ -255,6 +255,8 @@ function humanReport(report, { output, structure }) {
   lines.push(Object.entries(report.scoring.dimensions).map(([name, part]) => `${name} ${part.score}`).join(" · "));
   const { pairedElements, fallbackElements, unverifiedElements } = report.contrastCoverage;
   lines.push(`Contrast evidence  ${pairedElements} pixel pairs, ${fallbackElements} estimates, ${unverifiedElements} unverified`);
+  const offscreen = report.analyses.unverifiedPadding.length;
+  if (offscreen) lines.push(`Padding  ${offscreen} offscreen candidates excluded from scoring`);
   if (report.scoring.cap) lines.push(report.scoring.cap.reason);
   if (report.viewportReports) {
     for (const view of report.viewportReports) {

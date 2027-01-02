@@ -6,6 +6,7 @@ import { hierarchyCases } from "./hierarchy-cases.mjs";
 import { interactionCases } from "./interaction-cases.mjs";
 import { responsiveCases } from "./responsive-cases.mjs";
 import { visualRegionCases } from "./visual-region-cases.mjs";
+import { visualPaddingCases } from "./visual-padding-cases.mjs";
 import { visualControlCases } from "./visual-control-cases.mjs";
 import { visualSearchCases } from "./visual-search-cases.mjs";
 import { visualHeaderCases } from "./visual-header-cases.mjs";
@@ -22,6 +23,7 @@ import { scoringCases } from "./scoring-cases.mjs";
 // Small, offline reproductions of layouts from the live-site review. Keep
 // controls with real defects alongside the clean cases so silence cannot pass.
 const fixtures = [
+  ...visualPaddingCases,
   ...pageModelCases,
   ...tableToolbarCases,
   ...segmentedCases,

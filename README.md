@@ -79,6 +79,20 @@ of cards. These are heuristics. Gradients, images, occlusion and low contrast
 can obscure boundaries. Outside the capture and with `--no-screenshots`,
 UXly uses measured boxes, computed styles and grouping cues.
 
+For `cramped-padding`, UXly uses the same four captures as the contrast
+check. It locates text lines in the browser, then measures visible letters
+against the inner edges of the smallest enclosing surface in the image.
+The text and surface can be on separate layers. A warning needs two tight
+edges. A gap is tight below half the text size, with a minimum target of
+8 CSS pixels. Compact badges, inline text backgrounds, monospace values
+in tables and controls are excluded as panel candidates.
+
+`analyses.crampedPadding` records the measured sides in `gaps` (CSS pixels)
+with `source: "masked-pixel"`. Layout candidates whose text is outside the
+capture remain in `analyses.unverifiedPadding` and do not reduce the score.
+Without the four captures, UXly estimates spacing from layout and reports
+`source: "layout"`. That estimate can miss separate layers and hidden text.
+
 Browser semantics supply hints about control behavior, names and explicit
 relationships. Existing groups provide a fallback for overflowing content.
 A search box can control a table in another panel without moving into it.
@@ -312,7 +326,7 @@ Checks spatial relationships between sibling elements, sections, and panels.
 | `inconsistent-gap` | warn | Repeated same-tag children have uneven spacing between them |
 | `inconsistent-section-spacing` | warn | Vertical gaps between adjacent sibling sections deviate > 50% from the local median |
 | `inconsistent-padding` | warn | A component type has too many distinct padding values |
-| `cramped-padding` | warn | Container elements with very tight padding (< 6px) around non-interactive content |
+| `cramped-padding` | warn | Visible text sits too close to at least two panel edges |
 | `horizontal-overflow` | warn | Page content or controls extend beyond the available width |
 | `mobile-scale` | warn | A narrow browser has shrunk the page below 80% scale |
 | `tiny-ui-text` | warn | Visible control or label text is smaller than 11 CSS pixels |
